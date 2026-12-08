@@ -1280,3 +1280,111 @@
     opacity: 1;
     transform: translateX(-50%) translateY(0);
 }
+
+/* ---------- 系列合集卡片 & 抽屉 ---------- */
+.tm-card.tm-series-card {
+    border-style: solid;
+    box-shadow: 0 3px 0 -1px var(--tm-card-bg), 0 4px 0 0 var(--tm-line);
+}
+
+.tm-series-badge {
+    position: absolute;
+    left: 6px;
+    bottom: 6px;
+    padding: 2px 7px;
+    border-radius: 999px;
+    background: rgba(20, 22, 28, 0.72);
+    color: #ffffff;
+    font-size: 10px;
+    font-weight: 600;
+    line-height: 1.35;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+    pointer-events: none;
+}
+
+.tm-view-list .tm-series-badge {
+    display: none;
+}
+
+.tm-series-pill {
+    font-size: 10px;
+    font-weight: 600;
+    color: var(--tm-ink);
+    background: var(--tm-input-bg);
+    border: 1px solid var(--tm-line);
+    padding: 1px 6px;
+    border-radius: 6px;
+    white-space: nowrap;
+    flex-shrink: 0;
+}
+
+.tm-series-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    margin: 8px 0 12px 0;
+}
+
+.tm-series-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    border-radius: 12px;
+    border: 1.5px solid var(--tm-line);
+    background: var(--tm-input-bg);
+    cursor: pointer;
+}
+
+.tm-series-item.tm-current {
+    border-color: var(--tm-accent);
+    background: var(--tm-card-bg);
+}
+
+.tm-series-thumb {
+    width: 52px;
+    height: 38px;
+    border-radius: 8px;
+    overflow: hidden;
+    flex-shrink: 0;
+    background: var(--tm-card-bg);
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    font-weight: 700;
+    color: var(--tm-ink-sub);
+}
+
+.tm-series-thumb img {
+    width: 100%;
+    height: 100%;
+    object-fit: cover;
+    display: block;
+}
+
+.tm-series-item-info {
+    flex: 1;
+    min-width: 0;
+}
+
+.tm-series-item-name {
+    font-size: 13.5px;
+    font-weight: 600;
+    color: var(--tm-ink);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+}
+
+.tm-stat-box {
+    padding: 12px;
+    border-radius: 12px;
+    background: var(--tm-input-bg);
+    font-size: 13px;
+    line-height: 1.75;
+    margin: 8px 0 12px 0;
+}
+
