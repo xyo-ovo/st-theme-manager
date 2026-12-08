@@ -23,8 +23,15 @@
     const FULL_IMG_MAX_WIDTH = 1440;
     const MAX_RECENT = 15;
 
+    const BUILTIN_TABS = {
+        __all__: { id: '__all__', label: '全部', canHide: false },
+        __ungrouped__: { id: '__ungrouped__', label: '未分组', canHide: true },
+        __recent__: { id: '__recent__', label: '🕒 最近', canHide: true },
+        __fav__: { id: '__fav__', label: '★ 收藏', canHide: true },
+    };
+
     const DEFAULT_DATA = {
-        version: 3,
+        version: 4,
         viewMode: 'list',      // 'list' | 'grid'
         gridCols: 2,           // 1 | 2 | 3 | 4
         collapsed: false,
@@ -34,6 +41,8 @@
             { id: 'grp_dark', name: '暗黑' },
             { id: 'grp_cute', name: '可爱' },
         ],
+        tabOrder: ['__all__', '__ungrouped__', '__recent__', '__fav__', 'grp_light', 'grp_dark', 'grp_cute'],
+        hiddenTabs: [],        // string[] 可隐藏内置标签
         series: [],            // { id: string, name: string }[]
         recent: [],            // string[] 最近使用（最多15套）
         order: [],             // string[]
@@ -90,13 +99,16 @@
 
         if (saved && typeof saved === 'object') {
             const cols = Number(saved.gridCols);
+            const groups = Array.isArray(saved.groups) ? saved.groups.filter(g => g && g.id && g.name) : structuredClone(DEFAULT_DATA.groups);
             state.data = {
-                version: 3,
+                version: 4,
                 viewMode: saved.viewMode === 'grid' ? 'grid' : 'list',
                 gridCols: [1, 2, 3, 4].includes(cols) ? cols : 2,
                 collapsed: Boolean(saved.collapsed),
                 collapseSeries: saved.collapseSeries !== false,
-                groups: Array.isArray(saved.groups) ? saved.groups.filter(g => g && g.id && g.name) : structuredClone(DEFAULT_DATA.groups),
+                groups,
+                tabOrder: Array.isArray(saved.tabOrder) ? [...saved.tabOrder] : ['__all__', '__ungrouped__', '__recent__', '__fav__', ...groups.map(g => g.id)],
+                hiddenTabs: Array.isArray(saved.hiddenTabs) ? [...saved.hiddenTabs] : [],
                 series: Array.isArray(saved.series) ? saved.series.filter(s => s && s.id && s.name) : [],
                 recent: Array.isArray(saved.recent) ? saved.recent.slice(0, MAX_RECENT) : [],
                 order: Array.isArray(saved.order) ? [...saved.order] : [],
@@ -206,6 +218,54 @@
         state.toastEl.classList.add('tm-show');
         clearTimeout(state.toastTimer);
         state.toastTimer = setTimeout(() => state.toastEl.classList.remove('tm-show'), 2000);
+    }
+
+    function getNormalizedTabOrder() {
+        const builtinIds = Object.keys(BUILTIN_TABS);
+        const groupIds = state.data.groups.map(g => g.id);
+        const validSet = new Set([...builtinIds, ...groupIds]);
+        const result = [];
+        const seen = new Set();
+
+        for (const id of (state.data.tabOrder || [])) {
+            if (validSet.has(id) && !seen.has(id)) {
+                result.push(id);
+                seen.add(id);
+            }
+        }
+        for (const id of [...builtinIds, ...groupIds]) {
+            if (!seen.has(id)) {
+                result.push(id);
+                seen.add(id);
+            }
+        }
+        state.data.tabOrder = result;
+        return result;
+    }
+
+    function suggestSeriesName(names) {
+        if (!names || names.length === 0) return '';
+        if (names.length === 1) return names[0].slice(0, 28);
+        let prefix = names[0];
+        for (let i = 1; i < names.length; i++) {
+            const cur = names[i];
+            let j = 0;
+            while (j < prefix.length && j < cur.length && prefix[j] === cur[j]) j++;
+            prefix = prefix.slice(0, j);
+            if (!prefix) break;
+        }
+        prefix = prefix.replace(/[\s\-·•_（(【\[|]+$/g, '').trim();
+        if (prefix.length >= 2) return prefix.slice(0, 28);
+        return names[0].slice(0, 28);
+    }
+
+    function getShortVariantLabel(name, seriesName) {
+        if (!seriesName) return name;
+        if (name.startsWith(seriesName)) {
+            const rest = name.slice(seriesName.length).replace(/^[\s\-·•_（）()【】\[\]|]+/g, '').trim();
+            if (rest) return rest;
+        }
+        return name;
     }
 
     function recordRecent(themeName) {
@@ -561,7 +621,7 @@
             return true;
         }
 
-        updateCurrentCardHighlight(prev, themeName);
+        updateCurrentCardHighlight(themeName);
         showToast(`已切换：${themeName}`);
 
         requestAnimationFrame(() => {
@@ -573,33 +633,31 @@
         return true;
     }
 
-    function updateCurrentCardHighlight(prevName, nextName) {
+    /**
+     * 严格保证全场永远只有唯一 1 个「使用中」徽章
+     */
+    function updateCurrentCardHighlight(nextName) {
         if (!state.shellEl) return;
         const container = state.shellEl.querySelector('#tm-items');
         if (!container) return;
 
-        // 若有系列卡片包含旧/新主题，直接局部更新涉及的卡片
         container.querySelectorAll('.tm-card').forEach(card => {
+            let isCur = false;
             if (card.dataset.seriesId) {
-                const sid = card.dataset.seriesId;
-                const entry = state.displayEntries.find(e => e.type === 'series' && e.seriesId === sid);
-                if (entry && (entry.members.includes(prevName) || entry.members.includes(nextName))) {
-                    const isCur = entry.members.includes(nextName);
-                    card.classList.toggle('tm-current', isCur);
-                    const slot = card.querySelector('.tm-current-slot');
-                    if (slot) {
-                        slot.innerHTML = isCur ? '<span class="tm-current-pill">使用中</span>' : '';
-                    }
-                }
-            } else if (card.dataset.theme === prevName) {
-                card.classList.remove('tm-current');
-                card.querySelector('.tm-current-pill')?.remove();
-            } else if (card.dataset.theme === nextName) {
-                card.classList.add('tm-current');
-                const slot = card.querySelector('.tm-current-slot');
-                if (slot && !slot.querySelector('.tm-current-pill')) {
-                    slot.insertAdjacentHTML('afterbegin', '<span class="tm-current-pill">使用中</span>');
-                }
+                const entry = state.displayEntries.find(e => e.type === 'series' && e.seriesId === card.dataset.seriesId);
+                isCur = Boolean(entry && entry.members.includes(nextName));
+            } else if (card.dataset.theme) {
+                isCur = card.dataset.theme === nextName;
+            }
+
+            card.classList.toggle('tm-current', isCur);
+            const slot = card.querySelector('.tm-current-slot');
+            if (!slot) return;
+            const existingPill = slot.querySelector('.tm-current-pill');
+            if (isCur && !existingPill) {
+                slot.insertAdjacentHTML('afterbegin', '<span class="tm-current-pill">使用中</span>');
+            } else if (!isCur && existingPill) {
+                existingPill.remove();
             }
         });
         renderGroupsBar();
@@ -822,7 +880,7 @@
         select.addEventListener('change', () => {
             const next = getCurrentTheme();
             if (next) recordRecent(next);
-            updateCurrentCardHighlight(null, next);
+            updateCurrentCardHighlight(next);
             setTimeout(syncThemeMode, 160);
         });
 
@@ -858,7 +916,7 @@
             clearTimeout(searchTimer);
             searchTimer = setTimeout(() => {
                 state.searchQuery = val;
-                renderContent(true);
+                renderContent({ keepScroll: false });
             }, 140);
         });
         searchClear.addEventListener('click', () => {
@@ -866,7 +924,7 @@
             searchInput.value = '';
             searchClear.classList.remove('tm-show');
             searchInput.focus();
-            renderContent(true);
+            renderContent({ keepScroll: false });
         });
 
         shell.querySelector('#tm-groups-bar').addEventListener('click', (e) => {
@@ -880,7 +938,7 @@
                 clearExpandedTempUrls();
                 state.expandedTheme = null;
                 renderGroupsBar();
-                renderContent(true);
+                renderContent({ keepScroll: false });
             }
         });
 
@@ -982,7 +1040,7 @@
             state.expandedTheme = null;
             saveData();
             renderHeaderState();
-            renderContent(true);
+            renderContent({ keepScroll: true });
         } else if (act === 'cycle-cols') {
             const next = (state.data.gridCols % 4) + 1;
             state.data.gridCols = next;
@@ -1000,7 +1058,7 @@
             clearExpandedTempUrls();
             state.expandedTheme = null;
             renderHeaderState();
-            renderContent(true);
+            renderContent({ keepScroll: true });
         } else if (act === 'open-menu') {
             openMoreMenu();
         } else if (act === 'batch-select-all') {
@@ -1031,11 +1089,11 @@
        渲染（含最近使用 + 系列合集折叠）
        ====================================================================== */
 
-    function renderAll() {
+    function renderAll({ keepScroll = true } = {}) {
         if (!state.shellEl) return;
         renderHeaderState();
         renderGroupsBar();
-        renderContent(true);
+        renderContent({ keepScroll });
         updateBatchBar();
     }
 
@@ -1070,10 +1128,8 @@
         const allThemes = getOrderedThemes();
         const domSet = new Set(allThemes);
         const validIds = new Set(state.data.groups.map(g => g.id));
-
-        if (!['__all__', '__recent__', '__fav__', '__ungrouped__'].includes(state.activeGroup) && !validIds.has(state.activeGroup)) {
-            state.activeGroup = '__all__';
-        }
+        const hiddenSet = new Set(state.data.hiddenTabs || []);
+        const order = getNormalizedTabOrder();
 
         const recentCount = state.data.recent.filter(n => domSet.has(n)).length;
         let favCount = 0;
@@ -1087,13 +1143,24 @@
             else grpCounts.set(gid, (grpCounts.get(gid) || 0) + 1);
         }
 
-        const pills = [
-            { id: '__all__', label: '全部', count: allThemes.length },
-            { id: '__recent__', label: '🕒 最近', count: recentCount },
-            { id: '__fav__', label: '★ 收藏', count: favCount },
-            ...state.data.groups.map(g => ({ id: g.id, label: g.name, count: grpCounts.get(g.id) || 0 })),
-            { id: '__ungrouped__', label: '未分组', count: ungroupedCount },
-        ];
+        const pills = [];
+        for (const id of order) {
+            if (BUILTIN_TABS[id]) {
+                if (BUILTIN_TABS[id].canHide && hiddenSet.has(id)) continue;
+                const cnt = id === '__all__' ? allThemes.length
+                    : id === '__recent__' ? recentCount
+                    : id === '__fav__' ? favCount
+                    : ungroupedCount;
+                pills.push({ id, label: BUILTIN_TABS[id].label, count: cnt });
+            } else {
+                const g = state.data.groups.find(x => x.id === id);
+                if (g) pills.push({ id: g.id, label: g.name, count: grpCounts.get(g.id) || 0 });
+            }
+        }
+
+        if (!pills.some(p => p.id === state.activeGroup)) {
+            state.activeGroup = pills[0]?.id || '__all__';
+        }
 
         bar.innerHTML = pills.map(p => `
             <button type="button" class="tm-group-pill ${state.activeGroup === p.id ? 'tm-active' : ''}" data-gid="${escapeHtml(p.id)}">
@@ -1101,8 +1168,8 @@
                 <span class="tm-pill-count">${p.count}</span>
             </button>
         `).join('') + `
-            <button type="button" class="tm-group-pill tm-pill-add" data-add-group="1" title="新建或管理分组">
-                <i class="fa-solid fa-plus"></i> 分组
+            <button type="button" class="tm-group-pill tm-pill-add" data-add-group="1" title="管理分组与顶部顺序">
+                <i class="fa-solid fa-sliders"></i> 分组
             </button>
         `;
     }
@@ -1181,22 +1248,19 @@
     function buildSeriesCardHtml(entry, currentTheme) {
         const { seriesId, seriesName, members } = entry;
         const isCurrent = members.includes(currentTheme);
-        // 挑第一个有封面的成员作合集封面（优先当前使用中的）
         let coverTheme = (isCurrent && state.thumbs.has(currentTheme))
             ? currentTheme
             : (members.find(m => state.thumbs.has(m)) || members[0]);
         const thumbInfo = state.thumbs.get(coverTheme);
         const initial = getFirstChar(seriesName);
 
+        const variantPreview = members.slice(0, 3).map(m => getShortVariantLabel(m, seriesName)).join(' · ');
+
         const coverHtml = thumbInfo
-            ? `<img src="${thumbInfo.thumbBlobUrl}" alt="${escapeHtml(seriesName)}" loading="lazy" decoding="async" />` +
-              `<span class="tm-series-badge"><i class="fa-solid fa-layer-group"></i> ${members.length}套</span>`
+            ? `<img src="${thumbInfo.thumbBlobUrl}" alt="${escapeHtml(seriesName)}" loading="lazy" decoding="async" />`
             : `<div class="tm-cover-placeholder">
                    <span class="tm-cover-initial">${escapeHtml(initial)}</span>
-                   <span class="tm-cover-upload-hint"><i class="fa-solid fa-layer-group"></i> ${members.length}套系列</span>
                </div>`;
-
-        const subText = isCurrent ? `当前：${currentTheme}` : members.slice(0, 2).join(' · ');
 
         if (state.data.viewMode === 'list') {
             return `
@@ -1207,8 +1271,8 @@
                             <div class="tm-name">${escapeHtml(seriesName)}</div>
                             <div class="tm-meta-row">
                                 <div class="tm-meta-left">
-                                    <span class="tm-series-pill"><i class="fa-solid fa-layer-group"></i> 系列 · ${members.length}套</span>
-                                    <span class="tm-tag">${escapeHtml(subText)}</span>
+                                    <span class="tm-series-pill"><i class="fa-solid fa-layer-group"></i> 系列 ${members.length}套</span>
+                                    <span class="tm-series-sub">${escapeHtml(isCurrent ? `当前：${getShortVariantLabel(currentTheme, seriesName)}` : variantPreview)}</span>
                                 </div>
                             </div>
                         </div>
@@ -1225,11 +1289,15 @@
 
         return `
             <div class="tm-card tm-series-card ${isCurrent ? 'tm-current' : ''}" data-series-id="${escapeHtml(seriesId)}">
-                <div class="tm-cover">${coverHtml}</div>
+                <div class="tm-cover">
+                    ${coverHtml}
+                    <span class="tm-series-top-badge"><i class="fa-solid fa-layer-group"></i> 系列·${members.length}</span>
+                </div>
                 <div class="tm-info">
                     <div class="tm-info-top">
                         <div class="tm-name">${escapeHtml(seriesName)}</div>
                     </div>
+                    <div class="tm-series-sub">${escapeHtml(variantPreview)}</div>
                     <div class="tm-meta-row">
                         <span class="tm-series-pill"><i class="fa-solid fa-layer-group"></i> ${members.length}套</span>
                         <span class="tm-current-slot">${isCurrent ? '<span class="tm-current-pill">使用中</span>' : ''}</span>
@@ -1401,18 +1469,19 @@
         `;
     }
 
-    function renderContent(reset = true) {
+    function renderContent({ keepScroll = true } = {}) {
         const container = state.shellEl.querySelector('#tm-items');
+        const body = state.shellEl.querySelector('#tm-body');
+        const prevScroll = keepScroll ? body.scrollTop : 0;
+        const targetCount = keepScroll ? Math.max(PAGE_SIZE, state.renderedCount) : PAGE_SIZE;
+
         container.className = `tm-items tm-view-${state.data.viewMode}${state.sortMode ? ' tm-sorting' : ''}`;
         applyGridColsStyle();
 
-        if (reset) {
-            clearExpandedTempUrls();
-            state.displayEntries = computeDisplayEntries();
-            state.renderedCount = 0;
-            container.innerHTML = '';
-            state.shellEl.querySelector('#tm-body').scrollTop = 0;
-        }
+        clearExpandedTempUrls();
+        state.displayEntries = computeDisplayEntries();
+        state.renderedCount = 0;
+        container.innerHTML = '';
 
         if (state.displayEntries.length === 0) {
             container.innerHTML = `
@@ -1421,19 +1490,27 @@
                     ${state.searchQuery ? '没有找到匹配的美化主题' : (state.activeGroup === '__recent__' ? '还没有最近使用记录哦～' : '这个分组里还没有美化哦～')}
                 </div>
             `;
+            body.scrollTop = 0;
             return;
         }
 
-        appendNextBatch();
+        appendNextBatch(targetCount);
+
+        if (keepScroll) {
+            body.scrollTop = prevScroll;
+            requestAnimationFrame(() => { body.scrollTop = prevScroll; });
+        } else {
+            body.scrollTop = 0;
+        }
     }
 
-    function appendNextBatch() {
+    function appendNextBatch(batchSize = PAGE_SIZE) {
         const container = state.shellEl.querySelector('#tm-items');
         container.querySelector('.tm-load-more')?.remove();
 
         const list = state.displayEntries;
         const start = state.renderedCount;
-        const end = Math.min(start + PAGE_SIZE, list.length);
+        const end = Math.min(start + batchSize, list.length);
         if (start >= end) return;
 
         const currentTheme = getCurrentTheme();
@@ -2183,13 +2260,14 @@
     }
 
     function openAssignSeriesModal(themeNames) {
+        const suggested = suggestSeriesName(themeNames);
         const modal = openPortalModal(`
             <div class="tm-sheet-header">
                 <div class="tm-sheet-title">设置所属系列（${themeNames.length} 项）</div>
                 <button type="button" class="tm-icon-btn" data-close="1" style="border:none;"><i class="fa-solid fa-xmark"></i></button>
             </div>
             <div style="display:flex;gap:8px;margin-bottom:10px;">
-                <input type="text" class="tm-input" id="tm-new-series-input" placeholder="新建系列名（如：初雪日夜版）" maxlength="30" />
+                <input type="text" class="tm-input" id="tm-new-series-input" value="${escapeHtml(suggested)}" placeholder="输入系列名（已自动提取）" maxlength="30" />
                 <button type="button" class="tm-btn tm-btn-primary" id="tm-new-series-btn" style="flex-shrink:0;">新建并加入</button>
             </div>
             <div class="tm-action-list">
@@ -2213,7 +2291,7 @@
             saveData();
             state.selectedThemes.clear();
             modal.remove();
-            renderAll();
+            renderAll({ keepScroll: true });
             showToast(sid ? `已归入系列「${label}」✨` : '已移出系列');
         };
 
@@ -2228,8 +2306,7 @@
 
         const createAndJoin = () => {
             const input = modal.querySelector('#tm-new-series-input');
-            const name = input.value.trim().slice(0, 30);
-            if (!name) return;
+            const name = (input.value.trim() || suggested || '未命名系列').slice(0, 30);
             const id = uid('ser');
             state.data.series.push({ id, name });
             applySeries(id, name);
@@ -2389,53 +2466,83 @@
     function openGroupManagerModal() {
         const renderList = (modal) => {
             const listEl = modal.querySelector('#tm-grp-list');
-            if (state.data.groups.length === 0) {
-                listEl.innerHTML = `<div style="text-align:center;padding:16px;opacity:.6;font-size:13px;">还没有自定义分组，在下方新建一个吧～</div>`;
-            } else {
-                listEl.innerHTML = state.data.groups.map((g, i) => `
-                    <div class="tm-group-row" data-gid="${escapeHtml(g.id)}">
-                        <span class="tm-group-row-name">${escapeHtml(g.name)}</span>
-                        <button type="button" class="tm-sort-btn" data-gact="up" ${i === 0 ? 'disabled style="opacity:.35"' : ''}>
+            const order = getNormalizedTabOrder();
+            const hiddenSet = new Set(state.data.hiddenTabs || []);
+
+            listEl.innerHTML = order.map((id, i) => {
+                const isBuiltin = Boolean(BUILTIN_TABS[id]);
+                const grp = isBuiltin ? null : state.data.groups.find(x => x.id === id);
+                const label = isBuiltin ? BUILTIN_TABS[id].label : (grp?.name || id);
+                const isHidden = isBuiltin && BUILTIN_TABS[id].canHide && hiddenSet.has(id);
+
+                return `
+                    <div class="tm-group-row ${isHidden ? 'tm-row-hidden' : ''}" data-tid="${escapeHtml(id)}">
+                        <span class="tm-group-row-name">${escapeHtml(label)}${isBuiltin ? ' <span style="font-size:11px;opacity:.55;">(内置)</span>' : ''}</span>
+                        <button type="button" class="tm-sort-btn" data-gact="up" title="上移" ${i === 0 ? 'disabled style="opacity:.35"' : ''}>
                             <i class="fa-solid fa-chevron-up"></i>
                         </button>
-                        <button type="button" class="tm-sort-btn" data-gact="down" ${i === state.data.groups.length - 1 ? 'disabled style="opacity:.35"' : ''}>
+                        <button type="button" class="tm-sort-btn" data-gact="down" title="下移" ${i === order.length - 1 ? 'disabled style="opacity:.35"' : ''}>
                             <i class="fa-solid fa-chevron-down"></i>
                         </button>
-                        <button type="button" class="tm-sort-btn" data-gact="rename"><i class="fa-solid fa-pen"></i></button>
-                        <button type="button" class="tm-sort-btn" data-gact="del" style="color:var(--tm-danger);"><i class="fa-regular fa-trash-can"></i></button>
+                        ${isBuiltin
+                            ? (BUILTIN_TABS[id].canHide
+                                ? `<button type="button" class="tm-sort-btn" data-gact="toggle-hide" title="${isHidden ? '显示' : '隐藏'}">
+                                       <i class="fa-regular ${isHidden ? 'fa-eye-slash' : 'fa-eye'}"></i>
+                                   </button>`
+                                : `<span style="width:26px;"></span>`)
+                            : `<button type="button" class="tm-sort-btn" data-gact="rename" title="改名"><i class="fa-solid fa-pen"></i></button>
+                               <button type="button" class="tm-sort-btn" data-gact="del" title="删除" style="color:var(--tm-danger);"><i class="fa-regular fa-trash-can"></i></button>`
+                        }
                     </div>
-                `).join('');
-            }
+                `;
+            }).join('');
 
             listEl.querySelectorAll('[data-gact]').forEach(btn => {
                 btn.addEventListener('click', () => {
-                    const gid = btn.closest('.tm-group-row').dataset.gid;
-                    const idx = state.data.groups.findIndex(x => x.id === gid);
+                    const tid = btn.closest('.tm-group-row').dataset.tid;
+                    const ord = getNormalizedTabOrder();
+                    const idx = ord.indexOf(tid);
                     if (idx < 0) return;
                     const act = btn.dataset.gact;
-                    if (act === 'up' && idx > 0) [state.data.groups[idx - 1], state.data.groups[idx]] = [state.data.groups[idx], state.data.groups[idx - 1]];
-                    else if (act === 'down' && idx < state.data.groups.length - 1) [state.data.groups[idx + 1], state.data.groups[idx]] = [state.data.groups[idx], state.data.groups[idx + 1]];
-                    else if (act === 'rename') {
-                        const nextName = prompt('输入新的分组名称：', state.data.groups[idx].name);
-                        if (nextName && nextName.trim()) state.data.groups[idx].name = nextName.trim().slice(0, 24);
+
+                    if (act === 'up' && idx > 0) {
+                        [ord[idx - 1], ord[idx]] = [ord[idx], ord[idx - 1]];
+                        state.data.tabOrder = ord;
+                    } else if (act === 'down' && idx < ord.length - 1) {
+                        [ord[idx + 1], ord[idx]] = [ord[idx], ord[idx + 1]];
+                        state.data.tabOrder = ord;
+                    } else if (act === 'toggle-hide') {
+                        const set = new Set(state.data.hiddenTabs || []);
+                        if (set.has(tid)) set.delete(tid);
+                        else set.add(tid);
+                        state.data.hiddenTabs = Array.from(set);
+                    } else if (act === 'rename') {
+                        const g = state.data.groups.find(x => x.id === tid);
+                        if (!g) return;
+                        const nextName = prompt('输入新的分组名称：', g.name);
+                        if (nextName && nextName.trim()) g.name = nextName.trim().slice(0, 24);
                     } else if (act === 'del') {
-                        if (!confirm(`确定删除分组「${state.data.groups[idx].name}」？\n里面的美化会安全保留在「未分组」中。`)) return;
-                        state.data.groups.splice(idx, 1);
-                        Object.values(state.data.themes).forEach(m => { if (m.groupId === gid) delete m.groupId; });
-                        if (state.activeGroup === gid) state.activeGroup = '__all__';
+                        const gIdx = state.data.groups.findIndex(x => x.id === tid);
+                        if (gIdx < 0) return;
+                        if (!confirm(`确定删除分组「${state.data.groups[gIdx].name}」？\n里面的美化会安全保留在「未分组」中。`)) return;
+                        state.data.groups.splice(gIdx, 1);
+                        state.data.tabOrder = ord.filter(x => x !== tid);
+                        Object.values(state.data.themes).forEach(m => { if (m.groupId === tid) delete m.groupId; });
+                        if (state.activeGroup === tid) state.activeGroup = '__all__';
                     }
                     saveData();
                     renderList(modal);
-                    renderAll();
+                    renderAll({ keepScroll: true });
                 });
             });
         };
 
         const modal = openPortalModal(`
             <div class="tm-sheet-header">
-                <div class="tm-sheet-title">管理分组</div>
+                <div class="tm-sheet-title">管理分组与顶部顺序</div>
                 <button type="button" class="tm-icon-btn" data-close="1" style="border:none;"><i class="fa-solid fa-xmark"></i></button>
             </div>
+            <label class="tm-field-label" style="margin-top:0;">按上下箭头自由排顶栏顺序，内置标签可点眼睛隐藏</label>
             <div id="tm-grp-list"></div>
             <div style="display:flex;gap:8px;margin-top:10px;">
                 <input type="text" class="tm-input" id="tm-new-grp-input" placeholder="输入新分组名（如：奶油风）" maxlength="24" />
@@ -2450,7 +2557,9 @@
             const input = modal.querySelector('#tm-new-grp-input');
             const name = input.value.trim();
             if (!name) return;
-            state.data.groups.push({ id: uid('grp'), name: name.slice(0, 24) });
+            const id = uid('grp');
+            state.data.groups.push({ id, name: name.slice(0, 24) });
+            state.data.tabOrder = [...getNormalizedTabOrder(), id];
             input.value = '';
             saveData();
             renderList(modal);
@@ -2538,7 +2647,7 @@
                 saveData();
                 modal.remove();
                 renderHeaderState();
-                renderContent(true);
+                renderContent({ keepScroll: true });
             });
         });
 
@@ -2549,7 +2658,7 @@
                 if (act === 'toggle-series-collapse') {
                     state.data.collapseSeries = !state.data.collapseSeries;
                     saveData();
-                    renderContent(true);
+                    renderContent({ keepScroll: true });
                     showToast(state.data.collapseSeries ? '已开启同系列折叠合并' : '已切换为全部平铺显示');
                 }
                 else if (act === 'groups') openGroupManagerModal();
@@ -2608,6 +2717,8 @@
                 collapsed: Boolean(parsed.data.collapsed),
                 collapseSeries: parsed.data.collapseSeries !== false,
                 groups: parsed.data.groups,
+                tabOrder: Array.isArray(parsed.data.tabOrder) ? parsed.data.tabOrder : ['__all__', '__ungrouped__', '__recent__', '__fav__', ...parsed.data.groups.map(g => g.id)],
+                hiddenTabs: Array.isArray(parsed.data.hiddenTabs) ? parsed.data.hiddenTabs : [],
                 series: Array.isArray(parsed.data.series) ? parsed.data.series : [],
                 recent: Array.isArray(parsed.data.recent) ? parsed.data.recent.slice(0, MAX_RECENT) : [],
                 order: Array.isArray(parsed.data.order) ? parsed.data.order : [],

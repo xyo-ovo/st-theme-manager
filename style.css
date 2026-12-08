@@ -1281,43 +1281,97 @@
     transform: translateX(-50%) translateY(0);
 }
 
-/* ---------- 系列合集卡片 & 抽屉 ---------- */
+/* ---------- 系列合集卡片（立体叠层辨识度 + 极简黑白灰高级感） & 抽屉 ---------- */
 .tm-card.tm-series-card {
-    border-style: solid;
-    box-shadow: 0 3px 0 -1px var(--tm-card-bg), 0 4px 0 0 var(--tm-line);
+    overflow: visible;
+    margin-top: 6px;
+    border-color: color-mix(in srgb, var(--tm-ink) 22%, transparent);
+    box-shadow: 0 2px 8px rgba(0, 0, 0, 0.05);
 }
 
-.tm-series-badge {
+/* 顶部露出两层精致叠层背板，一眼区分系列合集与普通单卡 */
+.tm-view-grid .tm-card.tm-series-card::before,
+.tm-view-grid .tm-card.tm-series-card::after {
+    content: '';
     position: absolute;
-    left: 6px;
-    bottom: 6px;
-    padding: 2px 7px;
-    border-radius: 999px;
-    background: rgba(20, 22, 28, 0.72);
-    color: #ffffff;
-    font-size: 10px;
-    font-weight: 600;
-    line-height: 1.35;
-    display: inline-flex;
-    align-items: center;
-    gap: 3px;
+    left: 8px;
+    right: 8px;
+    height: 6px;
+    border-radius: 10px 10px 0 0;
+    border: 1.5px solid color-mix(in srgb, var(--tm-ink) 16%, transparent);
+    border-bottom: none;
+    background: var(--tm-card-bg);
     pointer-events: none;
 }
 
-.tm-view-list .tm-series-badge {
+.tm-view-grid .tm-card.tm-series-card::before {
+    top: -5px;
+    z-index: -1;
+}
+
+.tm-view-grid .tm-card.tm-series-card::after {
+    left: 16px;
+    right: 16px;
+    top: -9px;
+    opacity: 0.65;
+    z-index: -2;
+}
+
+.tm-view-grid .tm-card.tm-series-card .tm-cover {
+    border-radius: 11px 11px 0 0;
+}
+
+.tm-view-list .tm-card.tm-series-card {
+    margin-top: 0;
+    border-left: 3.5px solid var(--tm-accent);
+}
+
+.tm-series-top-badge {
+    position: absolute;
+    top: 6px;
+    right: 6px;
+    padding: 2px 8px;
+    border-radius: 999px;
+    background: var(--tm-accent);
+    color: var(--tm-accent-ink);
+    font-size: 10px;
+    font-weight: 700;
+    line-height: 1.4;
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    z-index: 2;
+    pointer-events: none;
+}
+
+.tm-view-list .tm-series-top-badge {
     display: none;
+}
+
+.tm-series-sub {
+    font-size: 10.5px;
+    color: var(--tm-ink-sub);
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
 }
 
 .tm-series-pill {
     font-size: 10px;
     font-weight: 600;
-    color: var(--tm-ink);
-    background: var(--tm-input-bg);
-    border: 1px solid var(--tm-line);
-    padding: 1px 6px;
+    color: var(--tm-accent-ink);
+    background: var(--tm-accent);
+    padding: 1.5px 7px;
     border-radius: 6px;
     white-space: nowrap;
     flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    gap: 3px;
+}
+
+.tm-group-row.tm-row-hidden {
+    opacity: 0.48;
 }
 
 .tm-series-list {
