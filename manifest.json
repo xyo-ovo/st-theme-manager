@@ -1,0 +1,12 @@
+{
+    "display_name": "美化管理器 (Theme Manager)",
+    "loading_order": 50,
+    "requires": [],
+    "optional": [],
+    "js": "index.js",
+    "css": "style.css",
+    "author": "xyo-ovo",
+    "version": "1.0.0",
+    "homePage": "https://github.com/xyo-ovo/st-theme-manager",
+    "auto_update": true
+}
