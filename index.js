@@ -1032,7 +1032,7 @@
                 state.searchQuery = '';
                 state.shellEl.querySelector('#tm-search-input').value = '';
                 state.shellEl.querySelector('#tm-search-clear').classList.remove('tm-show');
-                renderContent(true);
+                renderContent({ keepScroll: false });
             }
         } else if (act === 'toggle-view') {
             state.data.viewMode = state.data.viewMode === 'grid' ? 'list' : 'grid';
@@ -1374,7 +1374,6 @@
                             `}
                         </div>
                     </div>
-                    <div class="tm-list-expand" data-no-card="1"></div>
                 </div>
             `;
         }
@@ -1410,8 +1409,13 @@
     }
 
     async function populateListExpand(card, name) {
-        const box = card.querySelector('.tm-list-expand');
-        if (!box) return;
+        let box = card.querySelector('.tm-list-expand');
+        if (!box) {
+            box = document.createElement('div');
+            box.className = 'tm-list-expand';
+            box.dataset.noCard = '1';
+            card.appendChild(box);
+        }
         const meta = state.data.themes[name] || {};
         box.innerHTML = `<div style="text-align:center;padding:18px;font-size:12px;opacity:.6;">加载预览图中…</div>`;
 
@@ -1469,11 +1473,71 @@
         `;
     }
 
+    /**
+     * 捕获当前视口最顶部的可见卡片作为锚点（不管卡片高度/列数/系列怎么变，都能 0 偏差回到原位！）
+     */
+    function captureScrollAnchor() {
+        const body = state.shellEl?.querySelector('#tm-body');
+        const container = state.shellEl?.querySelector('#tm-items');
+        if (!body || !container || body.scrollTop <= 2) return null;
+
+        const bodyRect = body.getBoundingClientRect();
+        const cards = container.querySelectorAll('.tm-card');
+        for (const card of cards) {
+            const rect = card.getBoundingClientRect();
+            // 找到第一个底部在视口顶部下方（即可见）的卡片
+            if (rect.bottom > bodyRect.top + 8) {
+                const theme = card.dataset.theme || null;
+                const seriesId = card.dataset.seriesId || null;
+                let fallbackTheme = theme;
+                if (!fallbackTheme && seriesId) {
+                    const entry = state.displayEntries.find(e => e.type === 'series' && e.seriesId === seriesId);
+                    fallbackTheme = entry?.members?.[0] || null;
+                }
+                return {
+                    theme: fallbackTheme,
+                    seriesId,
+                    delta: rect.top - bodyRect.top,
+                    scrollTop: body.scrollTop,
+                };
+            }
+        }
+        return { theme: null, seriesId: null, delta: 0, scrollTop: body.scrollTop };
+    }
+
+    function restoreScrollAnchor(anchor) {
+        if (!anchor) return;
+        const body = state.shellEl?.querySelector('#tm-body');
+        const container = state.shellEl?.querySelector('#tm-items');
+        if (!body || !container) return;
+
+        let targetCard = null;
+        if (anchor.theme) {
+            targetCard = findCardEl(container, anchor.theme);
+            if (!targetCard) {
+                // 可能被折叠进了某个系列卡
+                const sid = state.data.themes[anchor.theme]?.seriesId;
+                if (sid) targetCard = container.querySelector(`.tm-card[data-series-id="${CSS.escape(sid)}"]`);
+            }
+        } else if (anchor.seriesId) {
+            targetCard = container.querySelector(`.tm-card[data-series-id="${CSS.escape(anchor.seriesId)}"]`);
+        }
+
+        if (targetCard) {
+            const bodyRect = body.getBoundingClientRect();
+            const cardRect = targetCard.getBoundingClientRect();
+            const diff = (cardRect.top - bodyRect.top) - anchor.delta;
+            body.scrollTop = Math.max(0, body.scrollTop + diff);
+        } else {
+            body.scrollTop = anchor.scrollTop;
+        }
+    }
+
     function renderContent({ keepScroll = true } = {}) {
         const container = state.shellEl.querySelector('#tm-items');
         const body = state.shellEl.querySelector('#tm-body');
-        const prevScroll = keepScroll ? body.scrollTop : 0;
-        const targetCount = keepScroll ? Math.max(PAGE_SIZE, state.renderedCount) : PAGE_SIZE;
+        const anchor = keepScroll ? captureScrollAnchor() : null;
+        const prevCount = keepScroll ? Math.max(PAGE_SIZE, state.renderedCount) : PAGE_SIZE;
 
         container.className = `tm-items tm-view-${state.data.viewMode}${state.sortMode ? ' tm-sorting' : ''}`;
         applyGridColsStyle();
@@ -1494,11 +1558,26 @@
             return;
         }
 
+        let targetCount = prevCount;
+        if (anchor && (anchor.theme || anchor.seriesId)) {
+            const anchorIdx = state.displayEntries.findIndex(e => {
+                if (anchor.theme) {
+                    if (e.type === 'theme' && e.name === anchor.theme) return true;
+                    if (e.type === 'series' && e.members.includes(anchor.theme)) return true;
+                }
+                if (anchor.seriesId && e.type === 'series' && e.seriesId === anchor.seriesId) return true;
+                return false;
+            });
+            if (anchorIdx >= 0) {
+                targetCount = Math.max(targetCount, anchorIdx + PAGE_SIZE);
+            }
+        }
+
         appendNextBatch(targetCount);
 
-        if (keepScroll) {
-            body.scrollTop = prevScroll;
-            requestAnimationFrame(() => { body.scrollTop = prevScroll; });
+        if (keepScroll && anchor) {
+            restoreScrollAnchor(anchor);
+            requestAnimationFrame(() => restoreScrollAnchor(anchor));
         } else {
             body.scrollTop = 0;
         }
@@ -1620,8 +1699,7 @@
             const prevCard = findCardEl(container, state.expandedTheme);
             if (prevCard) {
                 prevCard.classList.remove('tm-expanded');
-                const box = prevCard.querySelector('.tm-list-expand');
-                if (box) box.innerHTML = '';
+                prevCard.querySelector('.tm-list-expand')?.remove();
             }
             clearExpandedTempUrls();
         }
@@ -1629,8 +1707,7 @@
         if (wasExpanded) {
             state.expandedTheme = null;
             card.classList.remove('tm-expanded');
-            const box = card.querySelector('.tm-list-expand');
-            if (box) box.innerHTML = '';
+            card.querySelector('.tm-list-expand')?.remove();
             clearExpandedTempUrls();
         } else {
             state.expandedTheme = name;
@@ -2341,7 +2418,7 @@
         meta.fav = !meta.fav;
         saveData();
         renderGroupsBar();
-        if (state.activeGroup === '__fav__' && !meta.fav) renderContent(true);
+        if (state.activeGroup === '__fav__' && !meta.fav) renderContent({ keepScroll: true });
         else refreshSingleCard(name);
         showToast(meta.fav ? '已加入收藏 ★' : '已取消收藏');
     }

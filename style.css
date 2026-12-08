@@ -357,7 +357,7 @@
     gap: 8px;
 }
 
-/* ---------- 主题卡片（极致性能优化） ---------- */
+/* ---------- 主题卡片（移除 Android WebView 易卡顿的 content-visibility） ---------- */
 .tm-card {
     background: var(--tm-card-bg);
     border: 1.5px solid var(--tm-line);
@@ -367,21 +367,7 @@
     user-select: none;
     -webkit-tap-highlight-color: transparent;
     cursor: pointer;
-    contain: layout style paint;
-}
-
-.tm-view-list .tm-card {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 60px;
-}
-
-.tm-view-list .tm-card.tm-expanded {
-    content-visibility: visible;
-}
-
-.tm-view-grid .tm-card {
-    content-visibility: auto;
-    contain-intrinsic-size: auto 180px;
+    contain: layout style;
 }
 
 .tm-card.tm-current {
