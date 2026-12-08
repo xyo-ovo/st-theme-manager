@@ -18,17 +18,6 @@
     const CROP_OUT_W = 800;
     const CROP_OUT_H = 550; // 16:11
 
-    const COVER_GRADIENTS = [
-        'linear-gradient(135deg, #e0e7ff 0%, #f5d0fe 100%)',
-        'linear-gradient(135deg, #fce7f3 0%, #ffedd5 100%)',
-        'linear-gradient(135deg, #dcfce7 0%, #e0f2fe 100%)',
-        'linear-gradient(135deg, #fef3c7 0%, #fce7f3 100%)',
-        'linear-gradient(135deg, #e0f2fe 0%, #ede9fe 100%)',
-        'linear-gradient(135deg, #f3e8ff 0%, #dbeafe 100%)',
-        'linear-gradient(135deg, #ffe4e6 0%, #e0e7ff 100%)',
-        'linear-gradient(135deg, #d1fae5 0%, #fef9c3 100%)',
-    ];
-
     const DEFAULT_DATA = {
         version: 2,
         viewMode: 'list', // 默认列表或网格，记住用户上次选择
@@ -54,6 +43,7 @@
         previews: new Map(), // themeName -> dataUrl
         filteredList: [],
         renderedCount: 0,
+        inlineRootEl: null,
         shellEl: null,
         toastEl: null,
         toastTimer: null,
@@ -172,6 +162,15 @@
         const isLight = detectIsLightTheme();
         state.shellEl.classList.toggle('tm-light', isLight);
         state.shellEl.classList.toggle('tm-dark', !isLight);
+    }
+
+    function blockDrawerAutoClose(el) {
+        if (!el) return;
+        const stop = (e) => e.stopPropagation();
+        el.addEventListener('click', stop);
+        el.addEventListener('mousedown', stop);
+        el.addEventListener('pointerdown', stop);
+        el.addEventListener('touchstart', stop, { passive: true });
     }
 
     function showToast(msg) {
@@ -516,6 +515,9 @@
             <div class="tm-shell tm-light ${state.data.collapsed ? 'tm-collapsed' : ''}" id="tm-shell">
                 <div class="tm-header">
                     <div class="tm-header-left" data-act="toggle-collapse" title="展开/收起美化管理器">
+                        <button type="button" class="tm-exit-fs-btn" data-act="exit-fullscreen" title="退出全屏">
+                            <i class="fa-solid fa-arrow-left"></i> 退出
+                        </button>
                         <i class="fa-solid fa-chevron-down tm-collapse-caret"></i>
                         <span class="tm-header-title">美化管理</span>
                         <span class="tm-header-count" id="tm-total-count"></span>
@@ -575,7 +577,9 @@
         `;
 
         anchor.insertAdjacentElement('afterend', root);
+        state.inlineRootEl = root;
         state.shellEl = root.querySelector('#tm-shell');
+        blockDrawerAutoClose(state.shellEl);
 
         bindShellEvents();
         syncThemeMode();
@@ -695,18 +699,30 @@
        ====================================================================== */
 
     function toggleFullscreen(force) {
-        state.fullscreen = typeof force === 'boolean' ? force : !state.fullscreen;
-        if (state.fullscreen && state.data.collapsed) {
-            state.data.collapsed = false;
-            state.shellEl.classList.remove('tm-collapsed');
+        const next = typeof force === 'boolean' ? force : !state.fullscreen;
+        if (next === state.fullscreen) return;
+        state.fullscreen = next;
+
+        if (state.fullscreen) {
+            if (state.data.collapsed) {
+                state.data.collapsed = false;
+                state.shellEl.classList.remove('tm-collapsed');
+            }
+            // 移到 body 顶层，避免被酒馆设置抽屉的层叠上下文/顶栏遮挡
+            document.body.appendChild(state.shellEl);
+        } else if (state.inlineRootEl) {
+            state.inlineRootEl.appendChild(state.shellEl);
         }
+
         state.shellEl.classList.toggle('tm-fullscreen', state.fullscreen);
         const icon = state.shellEl.querySelector('[data-act="toggle-fullscreen"] i');
         if (icon) icon.className = state.fullscreen ? 'fa-solid fa-compress' : 'fa-solid fa-expand';
     }
 
     function handleTopAction(act) {
-        if (act === 'toggle-collapse') {
+        if (act === 'exit-fullscreen') {
+            toggleFullscreen(false);
+        } else if (act === 'toggle-collapse') {
             if (state.fullscreen) return;
             state.data.collapsed = !state.data.collapsed;
             state.shellEl.classList.toggle('tm-collapsed', state.data.collapsed);
@@ -866,12 +882,11 @@
         const isExpanded = state.data.viewMode === 'list' && !state.sortMode && state.expandedTheme === name;
         const preview = state.previews.get(name);
         const groupLabel = getGroupNameById(meta.groupId);
-        const gradient = COVER_GRADIENTS[hashString(name) % COVER_GRADIENTS.length];
         const initial = (name.trim()[0] || 'T').toUpperCase();
 
         const coverHtml = preview
             ? `<img src="${preview}" alt="${escapeHtml(name)}" loading="lazy" decoding="async" />`
-            : `<div class="tm-cover-placeholder" style="background:${gradient};">
+            : `<div class="tm-cover-placeholder">
                    <span class="tm-cover-initial">${escapeHtml(initial)}</span>
                    <span class="tm-cover-upload-hint" data-card-act="upload"><i class="fa-regular fa-image"></i> 传预览图</span>
                </div>`;
@@ -1471,6 +1486,7 @@
         const backdrop = document.createElement('div');
         backdrop.className = `tm-portal-backdrop ${center ? 'tm-center' : ''} ${isLight ? 'tm-light' : 'tm-dark'}`;
         backdrop.innerHTML = `<div class="tm-sheet">${html}</div>`;
+        blockDrawerAutoClose(backdrop);
         backdrop.addEventListener('click', (e) => {
             if (e.target === backdrop) backdrop.remove();
         });
@@ -1488,6 +1504,7 @@
             <img src="${src}" alt="${escapeHtml(themeName)}" />
             <div class="tm-lightbox-caption">${escapeHtml(themeName)}</div>
         `;
+        blockDrawerAutoClose(box);
         box.addEventListener('click', (e) => {
             if (e.target === box || e.target.closest('.tm-lightbox-close')) box.remove();
         });
