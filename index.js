@@ -1,10 +1,10 @@
 /**
- * 美化管理器 (Theme Manager) v2.0 for SillyTavern / TauriTavern
- * - 直接内嵌在用户设置页（支持折叠与一键全屏）
- * - 255+ 美化极致性能优化：分批增量渲染 + 事件委托 + 局部更新 + 零毛玻璃
- * - 列表视图支持点击展开大图预览与快捷操作
- * - 预览图上传支持自由拖动/缩放选择区域裁剪
- * - 改名直接修改酒馆真实主题名（同步后端文件、前端列表、分组与预览图）
+ * 美化管理器 (Theme Manager) v2.1 for SillyTavern / TauriTavern
+ * - 极致流畅：Blob URL 图片缓存 + DOM 主题列表缓存 + 防抖保存 + 分批增量 + 下一帧切换
+ * - 自定义列数：列表 / 1列 / 2列 / 3列 / 4列 自由切换
+ * - 多图预览画廊：支持裁剪封面 + 批量直传完整长图 + 列表展开横滑看图 + 多图相册左右切换
+ * - 「使用中」移至右侧，彻底不遮挡预览图
+ * - 真改名：直接修改酒馆真实美化名
  */
 
 (function () {
@@ -14,13 +14,15 @@
     const LS_KEY = 'st_theme_manager_backup_v1';
     const DB_NAME = 'st_theme_manager_db';
     const DB_STORE = 'previews';
-    const PAGE_SIZE = 24;
+    const PAGE_SIZE = 16;
     const CROP_OUT_W = 800;
     const CROP_OUT_H = 550; // 16:11
+    const FULL_IMG_MAX_SIDE = 1280; // 完整图最长边，清晰又省空间
 
     const DEFAULT_DATA = {
         version: 2,
-        viewMode: 'list', // 默认列表或网格，记住用户上次选择
+        viewMode: 'list', // 'list' | 'grid'
+        gridCols: 2,      // 1 | 2 | 3 | 4
         collapsed: false,
         groups: [
             { id: 'grp_light', name: '浅色' },
@@ -40,18 +42,21 @@
         fullscreen: false,
         expandedTheme: null,
         selectedThemes: new Set(),
-        previews: new Map(), // themeName -> dataUrl
+        // 预览图缓存：themeName -> { dataUrls: string[], blobUrls: string[] }
+        previews: new Map(),
+        domThemesCache: [],
         filteredList: [],
         renderedCount: 0,
         inlineRootEl: null,
         shellEl: null,
         toastEl: null,
         toastTimer: null,
+        saveTimer: null,
         scrollTicking: false,
     };
 
     /* ======================================================================
-       基础工具与持久化
+       基础工具与防抖持久化
        ====================================================================== */
 
     function getSTContext() {
@@ -75,9 +80,11 @@
         }
 
         if (saved && typeof saved === 'object') {
+            const cols = Number(saved.gridCols);
             state.data = {
                 version: 2,
                 viewMode: saved.viewMode === 'grid' ? 'grid' : 'list',
+                gridCols: [1, 2, 3, 4].includes(cols) ? cols : 2,
                 collapsed: Boolean(saved.collapsed),
                 groups: Array.isArray(saved.groups) ? saved.groups.filter(g => g && g.id && g.name) : structuredClone(DEFAULT_DATA.groups),
                 order: Array.isArray(saved.order) ? [...saved.order] : [],
@@ -89,17 +96,20 @@
     }
 
     function saveData() {
-        try {
-            localStorage.setItem(LS_KEY, JSON.stringify(state.data));
-        } catch { /* ignore */ }
+        clearTimeout(state.saveTimer);
+        state.saveTimer = setTimeout(() => {
+            try {
+                localStorage.setItem(LS_KEY, JSON.stringify(state.data));
+            } catch { /* ignore */ }
 
-        const ctx = getSTContext();
-        if (ctx?.extensionSettings) {
-            ctx.extensionSettings[EXT_KEY] = JSON.parse(JSON.stringify(state.data));
-            if (typeof ctx.saveSettingsDebounced === 'function') {
-                ctx.saveSettingsDebounced();
+            const ctx = getSTContext();
+            if (ctx?.extensionSettings) {
+                ctx.extensionSettings[EXT_KEY] = JSON.parse(JSON.stringify(state.data));
+                if (typeof ctx.saveSettingsDebounced === 'function') {
+                    ctx.saveSettingsDebounced();
+                }
             }
-        }
+        }, 260);
     }
 
     function escapeHtml(str) {
@@ -111,13 +121,9 @@
             .replace(/'/g, '&#39;');
     }
 
-    function hashString(str) {
-        let h = 0;
-        for (let i = 0; i < str.length; i++) {
-            h = ((h << 5) - h) + str.charCodeAt(i);
-            h |= 0;
-        }
-        return Math.abs(h);
+    function getFirstChar(str) {
+        const chars = Array.from(String(str ?? '').trim());
+        return (chars[0] || 'T').toUpperCase();
     }
 
     function uid(prefix = 'grp') {
@@ -182,12 +188,51 @@
         state.toastEl.textContent = msg;
         state.toastEl.classList.add('tm-show');
         clearTimeout(state.toastTimer);
-        state.toastTimer = setTimeout(() => state.toastEl.classList.remove('tm-show'), 2100);
+        state.toastTimer = setTimeout(() => state.toastEl.classList.remove('tm-show'), 2000);
     }
 
     /* ======================================================================
-       IndexedDB 预览图存储
+       IndexedDB 多图预览存储 + Blob URL 高性能缓存
        ====================================================================== */
+
+    function dataUrlToBlobUrl(dataUrl) {
+        try {
+            const parts = dataUrl.split(',');
+            if (parts.length < 2) return dataUrl;
+            const mimeMatch = parts[0].match(/:(.*?);/);
+            const mime = mimeMatch ? mimeMatch[1] : 'image/webp';
+            const bin = atob(parts[1]);
+            const arr = new Uint8Array(bin.length);
+            for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+            return URL.createObjectURL(new Blob([arr], { type: mime }));
+        } catch {
+            return dataUrl;
+        }
+    }
+
+    function setPreviewCache(themeName, dataUrls) {
+        const old = state.previews.get(themeName);
+        if (old?.blobUrls) {
+            old.blobUrls.forEach(u => {
+                if (u.startsWith('blob:')) URL.revokeObjectURL(u);
+            });
+        }
+        const clean = (Array.isArray(dataUrls) ? dataUrls : []).filter(u => typeof u === 'string' && u.startsWith('data:image/'));
+        if (clean.length === 0) {
+            state.previews.delete(themeName);
+            return;
+        }
+        const blobUrls = clean.map(dataUrlToBlobUrl);
+        state.previews.set(themeName, { dataUrls: clean, blobUrls });
+    }
+
+    function getPreviewUrls(themeName) {
+        return state.previews.get(themeName)?.blobUrls || [];
+    }
+
+    function getPreviewDataUrls(themeName) {
+        return state.previews.get(themeName)?.dataUrls || [];
+    }
 
     let dbPromise = null;
     function openDB() {
@@ -225,8 +270,11 @@
             const vals = valsReq.result || [];
             state.previews.clear();
             keys.forEach((k, idx) => {
-                if (typeof vals[idx] === 'string') {
-                    state.previews.set(String(k), vals[idx]);
+                const v = vals[idx];
+                if (typeof v === 'string' && v.startsWith('data:image/')) {
+                    setPreviewCache(String(k), [v]);
+                } else if (Array.isArray(v) && v.length > 0) {
+                    setPreviewCache(String(k), v);
                 }
             });
         } catch (err) {
@@ -234,12 +282,17 @@
         }
     }
 
-    async function savePreview(themeName, dataUrl) {
-        state.previews.set(themeName, dataUrl);
+    async function saveThemePreviews(themeName, dataUrls) {
+        const clean = (Array.isArray(dataUrls) ? dataUrls : []).filter(u => typeof u === 'string' && u.startsWith('data:image/'));
+        setPreviewCache(themeName, clean);
         try {
             const db = await openDB();
             const tx = db.transaction(DB_STORE, 'readwrite');
-            tx.objectStore(DB_STORE).put(dataUrl, themeName);
+            if (clean.length === 0) {
+                tx.objectStore(DB_STORE).delete(themeName);
+            } else {
+                tx.objectStore(DB_STORE).put(clean, themeName);
+            }
             await new Promise((res, rej) => {
                 tx.oncomplete = res;
                 tx.onerror = () => rej(tx.error);
@@ -249,37 +302,68 @@
         }
     }
 
-    async function deletePreview(themeName) {
-        state.previews.delete(themeName);
-        try {
-            const db = await openDB();
-            const tx = db.transaction(DB_STORE, 'readwrite');
-            tx.objectStore(DB_STORE).delete(themeName);
-            await new Promise((res, rej) => {
-                tx.oncomplete = res;
-                tx.onerror = () => rej(tx.error);
-            });
-        } catch (err) {
-            console.warn('[ThemeManager] IndexedDB delete failed:', err);
-        }
+    function compressFullImage(file) {
+        return new Promise((resolve, reject) => {
+            const reader = new FileReader();
+            reader.onerror = () => reject(new Error('读取图片失败'));
+            reader.onload = () => {
+                const img = new Image();
+                img.onerror = () => reject(new Error('图片格式不支持'));
+                img.onload = () => {
+                    let { width, height } = img;
+                    if (width > FULL_IMG_MAX_SIDE || height > FULL_IMG_MAX_SIDE) {
+                        if (width >= height) {
+                            height = Math.round((height * FULL_IMG_MAX_SIDE) / width);
+                            width = FULL_IMG_MAX_SIDE;
+                        } else {
+                            width = Math.round((width * FULL_IMG_MAX_SIDE) / height);
+                            height = FULL_IMG_MAX_SIDE;
+                        }
+                    }
+                    const canvas = document.createElement('canvas');
+                    canvas.width = width;
+                    canvas.height = height;
+                    const ctx = canvas.getContext('2d');
+                    ctx.imageSmoothingEnabled = true;
+                    ctx.imageSmoothingQuality = 'high';
+                    ctx.drawImage(img, 0, 0, width, height);
+                    let dataUrl = canvas.toDataURL('image/webp', 0.86);
+                    if (!dataUrl.startsWith('data:image/webp')) {
+                        dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+                    }
+                    resolve(dataUrl);
+                };
+                img.src = reader.result;
+            };
+            reader.readAsDataURL(file);
+        });
     }
 
     /* ======================================================================
-       酒馆主题读取、切换与【真改名】
+       酒馆主题读取（带缓存）、秒响应切换与【真改名】
        ====================================================================== */
 
     function getThemeSelect() {
         return document.getElementById('themes');
     }
 
-    function getAllThemesFromDOM() {
+    function refreshDomThemesCache() {
         const select = getThemeSelect();
-        if (!select) return [];
+        if (!select) {
+            state.domThemesCache = [];
+            return state.domThemesCache;
+        }
         const list = [];
         for (const opt of select.options) {
             if (opt.value) list.push(opt.value);
         }
+        state.domThemesCache = list;
         return list;
+    }
+
+    function getAllThemes() {
+        if (state.domThemesCache.length === 0) refreshDomThemesCache();
+        return state.domThemesCache;
     }
 
     function getCurrentTheme() {
@@ -288,7 +372,7 @@
     }
 
     function getOrderedThemes() {
-        const domThemes = getAllThemesFromDOM();
+        const domThemes = getAllThemes();
         const domSet = new Set(domThemes);
 
         const ordered = state.data.order.filter(name => domSet.has(name));
@@ -310,23 +394,25 @@
             showToast('未找到酒馆主题选择器');
             return false;
         }
-        const exists = Array.from(select.options).some(o => o.value === themeName);
-        if (!exists) {
-            showToast('该主题已不存在');
-            return false;
-        }
         const prev = select.value;
-        select.value = themeName;
-        if (window.jQuery) {
-            window.jQuery(select).trigger('change');
-        } else {
-            select.dispatchEvent(new Event('change', { bubbles: true }));
+        if (prev === themeName) {
+            showToast(`正在使用：${themeName}`);
+            return true;
         }
 
-        // 局部精准更新当前选中态，不重绘 255 张卡片
+        // 先立刻更新卡片高亮与 Toast，下一帧再触发酒馆全页重算，体感丝滑不顿卡！
         updateCurrentCardHighlight(prev, themeName);
-        setTimeout(syncThemeMode, 140);
         showToast(`已切换：${themeName}`);
+
+        requestAnimationFrame(() => {
+            select.value = themeName;
+            if (window.jQuery) {
+                window.jQuery(select).trigger('change');
+            } else {
+                select.dispatchEvent(new Event('change', { bubbles: true }));
+            }
+            setTimeout(syncThemeMode, 160);
+        });
         return true;
     }
 
@@ -339,15 +425,15 @@
             const prevCard = findCardEl(container, prevName);
             if (prevCard) {
                 prevCard.classList.remove('tm-current');
-                prevCard.querySelector('.tm-badge-current')?.remove();
+                prevCard.querySelector('.tm-current-pill')?.remove();
             }
         }
         const nextCard = findCardEl(container, nextName);
         if (nextCard) {
             nextCard.classList.add('tm-current');
-            const cover = nextCard.querySelector('.tm-cover');
-            if (cover && !cover.querySelector('.tm-badge-current') && !state.sortMode) {
-                cover.insertAdjacentHTML('beforeend', '<span class="tm-badge-current">使用中</span>');
+            if (!nextCard.querySelector('.tm-current-pill')) {
+                const slot = nextCard.querySelector('.tm-current-slot');
+                if (slot) slot.insertAdjacentHTML('afterbegin', '<span class="tm-current-pill">使用中</span>');
             }
         }
     }
@@ -360,9 +446,6 @@
         return null;
     }
 
-    /**
-     * 真改名：修改酒馆真实主题文件（先保存新名 -> 再删除旧名 -> 同步内存/DOM/分组/预览图）
-     */
     async function renameThemeReal(oldName, rawNewName) {
         const newName = rawNewName.trim().replace(/[\\/:*?"<>|]/g, '').trim();
         if (!newName) {
@@ -371,8 +454,7 @@
         }
         if (newName === oldName) return true;
 
-        const existing = getAllThemesFromDOM();
-        if (existing.includes(newName)) {
+        if (getAllThemes().includes(newName)) {
             showToast('已存在同名的美化主题，换个名字吧');
             return false;
         }
@@ -382,7 +464,6 @@
             ? ctx.getRequestHeaders()
             : { 'Content-Type': 'application/json' };
 
-        // 1. 获取酒馆前端 power-user 模块（若可用）以及原主题完整 JSON
         let puModule = null;
         let themeObj = null;
 
@@ -418,7 +499,6 @@
             return false;
         }
 
-        // 2. 先保存新名文件（原子防丢）
         const newThemeObj = { ...JSON.parse(JSON.stringify(themeObj)), name: newName };
         const saveRes = await fetch('/api/themes/save', {
             method: 'POST',
@@ -430,7 +510,6 @@
             return false;
         }
 
-        // 3. 再删除旧名文件
         const delRes = await fetch('/api/themes/delete', {
             method: 'POST',
             headers,
@@ -440,25 +519,18 @@
             showToast('新主题已保存，但旧文件删除失败，请刷新确认');
         }
 
-        // 4. 同步酒馆内存中的 themes 与 power_user.theme
         if (puModule) {
             if (Array.isArray(puModule.themes)) {
                 const idx = puModule.themes.findIndex(t => t && t.name === oldName);
-                if (idx >= 0) {
-                    puModule.themes[idx] = newThemeObj;
-                } else {
-                    puModule.themes.push(newThemeObj);
-                }
+                if (idx >= 0) puModule.themes[idx] = newThemeObj;
+                else puModule.themes.push(newThemeObj);
             }
             if (puModule.power_user && puModule.power_user.theme === oldName) {
                 puModule.power_user.theme = newName;
-                if (typeof ctx?.saveSettingsDebounced === 'function') {
-                    ctx.saveSettingsDebounced();
-                }
+                if (typeof ctx?.saveSettingsDebounced === 'function') ctx.saveSettingsDebounced();
             }
         }
 
-        // 5. 同步 <select id="themes"> 的 option
         const select = getThemeSelect();
         if (select) {
             const wasSelected = select.value === oldName;
@@ -471,8 +543,8 @@
             }
             if (wasSelected) select.value = newName;
         }
+        refreshDomThemesCache();
 
-        // 6. 迁移管理器元数据（order、分组/收藏、预览图、展开状态）
         const orderIdx = state.data.order.indexOf(oldName);
         if (orderIdx >= 0) state.data.order[orderIdx] = newName;
         if (state.data.themes[oldName]) {
@@ -486,10 +558,10 @@
         }
         saveData();
 
-        if (state.previews.has(oldName)) {
-            const img = state.previews.get(oldName);
-            await savePreview(newName, img);
-            await deletePreview(oldName);
+        const oldImgs = getPreviewDataUrls(oldName);
+        if (oldImgs.length > 0) {
+            await saveThemePreviews(newName, [...oldImgs]);
+            await saveThemePreviews(oldName, []);
         }
 
         renderAll();
@@ -498,7 +570,7 @@
     }
 
     /* ======================================================================
-       主界面注入（直接放在设置页外面）
+       主界面注入
        ====================================================================== */
 
     function injectInlineManager() {
@@ -508,6 +580,8 @@
 
         const anchor = select.closest('.flex-container') || select.parentElement;
         if (!anchor) return false;
+
+        refreshDomThemesCache();
 
         const root = document.createElement('div');
         root.id = 'tm-inline-root';
@@ -526,8 +600,11 @@
                         <button type="button" class="tm-icon-btn" data-act="toggle-search" title="搜索">
                             <i class="fa-solid fa-magnifying-glass"></i>
                         </button>
-                        <button type="button" class="tm-icon-btn" data-act="toggle-view" title="切换列表/画廊视图">
+                        <button type="button" class="tm-icon-btn" data-act="toggle-view" title="切换列表/画廊">
                             <i class="fa-solid fa-border-all"></i>
+                        </button>
+                        <button type="button" class="tm-icon-btn tm-cols-btn" data-act="cycle-cols" title="切换列数" style="display:none;">
+                            2列
                         </button>
                         <button type="button" class="tm-icon-btn" data-act="toggle-sort" title="整理排序">
                             <i class="fa-solid fa-arrow-up-wide-short"></i>
@@ -571,7 +648,8 @@
                     </div>
                 </div>
 
-                <input type="file" id="tm-file-input" accept="image/*" style="display:none;" />
+                <input type="file" id="tm-file-single" accept="image/*" style="display:none;" />
+                <input type="file" id="tm-file-multi" accept="image/*" multiple style="display:none;" />
                 <input type="file" id="tm-import-input" accept=".json,application/json" style="display:none;" />
             </div>
         `;
@@ -585,7 +663,6 @@
         syncThemeMode();
         renderAll();
 
-        // 监听原主题下拉框变化（外部切换、导入/删除主题）
         select.addEventListener('change', () => {
             const cur = getCurrentTheme();
             const container = state.shellEl.querySelector('#tm-items');
@@ -593,18 +670,21 @@
                 container.querySelectorAll('.tm-card.tm-current').forEach(c => {
                     if (c.dataset.theme !== cur) {
                         c.classList.remove('tm-current');
-                        c.querySelector('.tm-badge-current')?.remove();
+                        c.querySelector('.tm-current-pill')?.remove();
                     }
                 });
                 updateCurrentCardHighlight(null, cur);
             }
-            setTimeout(syncThemeMode, 140);
+            setTimeout(syncThemeMode, 160);
         });
 
         let moTimer = null;
         const mo = new MutationObserver(() => {
             clearTimeout(moTimer);
-            moTimer = setTimeout(() => renderAll(), 150);
+            moTimer = setTimeout(() => {
+                refreshDomThemesCache();
+                renderAll();
+            }, 180);
         });
         mo.observe(select, { childList: true });
 
@@ -614,7 +694,6 @@
     function bindShellEvents() {
         const shell = state.shellEl;
 
-        // 顶部按钮
         shell.querySelectorAll('[data-act]').forEach(el => {
             el.addEventListener('click', (e) => {
                 e.stopPropagation();
@@ -622,7 +701,6 @@
             });
         });
 
-        // 搜索（防抖 120ms，255 套秒搜不掉帧）
         const searchInput = shell.querySelector('#tm-search-input');
         const searchClear = shell.querySelector('#tm-search-clear');
         let searchTimer = null;
@@ -633,7 +711,7 @@
             searchTimer = setTimeout(() => {
                 state.searchQuery = val;
                 renderContent(true);
-            }, 120);
+            }, 140);
         });
         searchClear.addEventListener('click', () => {
             state.searchQuery = '';
@@ -643,10 +721,8 @@
             renderContent(true);
         });
 
-        // 分组栏点击委托
         shell.querySelector('#tm-groups-bar').addEventListener('click', (e) => {
-            const addBtn = e.target.closest('[data-add-group]');
-            if (addBtn) {
+            if (e.target.closest('[data-add-group]')) {
                 openGroupManagerModal();
                 return;
             }
@@ -659,7 +735,6 @@
             }
         });
 
-        // 列表滚动增量加载（rAF 节流）
         const body = shell.querySelector('#tm-body');
         body.addEventListener('scroll', () => {
             if (state.scrollTicking) return;
@@ -667,35 +742,29 @@
             requestAnimationFrame(() => {
                 state.scrollTicking = false;
                 if (state.renderedCount < state.filteredList.length) {
-                    if (body.scrollTop + body.clientHeight >= body.scrollHeight - 220) {
+                    if (body.scrollTop + body.clientHeight >= body.scrollHeight - 200) {
                         appendNextBatch();
                     }
                 }
             });
         }, { passive: true });
 
-        // 卡片列表单容器事件委托（极低内存占用！）
         const itemsEl = shell.querySelector('#tm-items');
         itemsEl.addEventListener('click', handleItemsClick);
         itemsEl.addEventListener('pointerdown', handleItemsPointerDown);
 
-        // 导入备份
         shell.querySelector('#tm-import-input').addEventListener('change', handleImportBackup);
 
-        // ESC 退出全屏或关闭弹窗
         document.addEventListener('keydown', (e) => {
             if (e.key !== 'Escape') return;
             const topModal = document.querySelector('.tm-lightbox, .tm-portal-backdrop');
-            if (topModal) {
-                topModal.remove();
-            } else if (state.fullscreen) {
-                toggleFullscreen(false);
-            }
+            if (topModal) topModal.remove();
+            else if (state.fullscreen) toggleFullscreen(false);
         });
     }
 
     /* ======================================================================
-       顶部按钮逻辑
+       顶部按钮与列数切换
        ====================================================================== */
 
     function toggleFullscreen(force) {
@@ -708,7 +777,6 @@
                 state.data.collapsed = false;
                 state.shellEl.classList.remove('tm-collapsed');
             }
-            // 移到 body 顶层，避免被酒馆设置抽屉的层叠上下文/顶栏遮挡
             document.body.appendChild(state.shellEl);
         } else if (state.inlineRootEl) {
             state.inlineRootEl.appendChild(state.shellEl);
@@ -717,6 +785,17 @@
         state.shellEl.classList.toggle('tm-fullscreen', state.fullscreen);
         const icon = state.shellEl.querySelector('[data-act="toggle-fullscreen"] i');
         if (icon) icon.className = state.fullscreen ? 'fa-solid fa-compress' : 'fa-solid fa-expand';
+    }
+
+    function applyGridColsStyle() {
+        const container = state.shellEl?.querySelector('#tm-items');
+        if (!container) return;
+        const cols = state.data.gridCols || 2;
+        container.style.setProperty('--tm-cols', String(cols));
+        container.classList.remove('tm-cols-1', 'tm-cols-2', 'tm-cols-3', 'tm-cols-4');
+        if (state.data.viewMode === 'grid') {
+            container.classList.add(`tm-cols-${cols}`);
+        }
     }
 
     function handleTopAction(act) {
@@ -751,6 +830,13 @@
             saveData();
             renderHeaderState();
             renderContent(true);
+        } else if (act === 'cycle-cols') {
+            const next = (state.data.gridCols % 4) + 1; // 1 -> 2 -> 3 -> 4 -> 1
+            state.data.gridCols = next;
+            saveData();
+            renderHeaderState();
+            applyGridColsStyle();
+            showToast(`已切换为 ${next} 列画廊`);
         } else if (act === 'toggle-sort') {
             if (state.data.collapsed) {
                 state.data.collapsed = false;
@@ -782,7 +868,7 @@
     }
 
     /* ======================================================================
-       渲染（分批增量 + 局部更新）
+       渲染（分批增量 + Blob URL + 使用中右置）
        ====================================================================== */
 
     function renderAll() {
@@ -800,6 +886,12 @@
         const viewIcon = state.shellEl.querySelector('[data-act="toggle-view"] i');
         viewIcon.className = state.data.viewMode === 'grid' ? 'fa-solid fa-list' : 'fa-solid fa-border-all';
 
+        const colsBtn = state.shellEl.querySelector('[data-act="cycle-cols"]');
+        if (colsBtn) {
+            colsBtn.style.display = state.data.viewMode === 'grid' ? 'inline-flex' : 'none';
+            colsBtn.textContent = `${state.data.gridCols}列`;
+        }
+
         const sortBtn = state.shellEl.querySelector('[data-act="toggle-sort"]');
         sortBtn.classList.toggle('tm-active', state.sortMode);
         sortBtn.querySelector('.tm-sort-label').textContent = state.sortMode ? '完成' : '整理';
@@ -813,18 +905,6 @@
         if (info) info.textContent = `已选 ${state.selectedThemes.size} 项`;
     }
 
-    function countThemesInGroup(groupKey, allThemes, validIds) {
-        if (groupKey === '__all__') return allThemes.length;
-        if (groupKey === '__fav__') return allThemes.filter(t => state.data.themes[t]?.fav).length;
-        if (groupKey === '__ungrouped__') {
-            return allThemes.filter(t => {
-                const gid = state.data.themes[t]?.groupId;
-                return !gid || !validIds.has(gid);
-            }).length;
-        }
-        return allThemes.filter(t => state.data.themes[t]?.groupId === groupKey).length;
-    }
-
     function renderGroupsBar() {
         const bar = state.shellEl.querySelector('#tm-groups-bar');
         const allThemes = getOrderedThemes();
@@ -834,15 +914,30 @@
             state.activeGroup = '__all__';
         }
 
+        // 单次遍历统计所有分组计数，比之前多次 filter 快 N 倍
+        let favCount = 0;
+        let ungroupedCount = 0;
+        const grpCounts = new Map();
+        for (const t of allThemes) {
+            const meta = state.data.themes[t];
+            if (meta?.fav) favCount++;
+            const gid = meta?.groupId;
+            if (!gid || !validIds.has(gid)) {
+                ungroupedCount++;
+            } else {
+                grpCounts.set(gid, (grpCounts.get(gid) || 0) + 1);
+            }
+        }
+
         const pills = [
-            { id: '__all__', label: '全部', count: countThemesInGroup('__all__', allThemes, validIds) },
-            { id: '__fav__', label: '★ 收藏', count: countThemesInGroup('__fav__', allThemes, validIds) },
+            { id: '__all__', label: '全部', count: allThemes.length },
+            { id: '__fav__', label: '★ 收藏', count: favCount },
             ...state.data.groups.map(g => ({
                 id: g.id,
                 label: g.name,
-                count: countThemesInGroup(g.id, allThemes, validIds),
+                count: grpCounts.get(g.id) || 0,
             })),
-            { id: '__ungrouped__', label: '未分组', count: countThemesInGroup('__ungrouped__', allThemes, validIds) },
+            { id: '__ungrouped__', label: '未分组', count: ungroupedCount },
         ];
 
         bar.innerHTML = pills.map(p => `
@@ -880,12 +975,15 @@
         const isCurrent = name === currentTheme;
         const isSelected = state.selectedThemes.has(name);
         const isExpanded = state.data.viewMode === 'list' && !state.sortMode && state.expandedTheme === name;
-        const preview = state.previews.get(name);
+        const urls = getPreviewUrls(name);
+        const coverUrl = urls[0] || '';
+        const imgCount = urls.length;
         const groupLabel = getGroupNameById(meta.groupId);
-        const initial = (name.trim()[0] || 'T').toUpperCase();
+        const initial = getFirstChar(name);
 
-        const coverHtml = preview
-            ? `<img src="${preview}" alt="${escapeHtml(name)}" loading="lazy" decoding="async" />`
+        const coverHtml = coverUrl
+            ? `<img src="${coverUrl}" alt="${escapeHtml(name)}" loading="lazy" decoding="async" />` +
+              (imgCount > 1 ? `<span class="tm-img-count">${imgCount}图</span>` : '')
             : `<div class="tm-cover-placeholder">
                    <span class="tm-cover-initial">${escapeHtml(initial)}</span>
                    <span class="tm-cover-upload-hint" data-card-act="upload"><i class="fa-regular fa-image"></i> 传预览图</span>
@@ -915,23 +1013,27 @@
                         <div class="tm-select-check"><i class="fa-solid fa-check"></i></div>
                         <div class="tm-cover" data-card-act="toggle-expand" title="点击展开预览图">
                             ${coverHtml}
-                            ${isCurrent ? '<span class="tm-badge-current">使用中</span>' : ''}
                         </div>
                         <div class="tm-info">
                             <div class="tm-name">${escapeHtml(name)}</div>
                             <div class="tm-meta-row">
-                                <span class="tm-tag">${meta.fav ? '★ ' : ''}${escapeHtml(groupLabel)}</span>
-                                ${preview ? '<span class="tm-tag" style="opacity:.75;"><i class="fa-regular fa-image"></i> 有图</span>' : ''}
+                                <div class="tm-meta-left">
+                                    <span class="tm-tag">${meta.fav ? '★ ' : ''}${escapeHtml(groupLabel)}</span>
+                                    ${imgCount > 0 ? `<span class="tm-tag" style="opacity:.78;"><i class="fa-regular fa-image"></i> ${imgCount}图</span>` : ''}
+                                </div>
                             </div>
                         </div>
-                        ${state.sortMode ? sortControlsHtml : `
-                            <button type="button" class="tm-expand-btn" data-card-act="toggle-expand" title="展开/收起预览图">
-                                <i class="fa-solid fa-chevron-down"></i>
-                            </button>
-                            <button type="button" class="tm-more-btn" data-card-act="more" title="更多操作">
-                                <i class="fa-solid fa-ellipsis-vertical"></i>
-                            </button>
-                        `}
+                        <div class="tm-list-right tm-current-slot">
+                            ${isCurrent ? '<span class="tm-current-pill">使用中</span>' : ''}
+                            ${state.sortMode ? sortControlsHtml : `
+                                <button type="button" class="tm-expand-btn" data-card-act="toggle-expand" title="展开/收起预览图">
+                                    <i class="fa-solid fa-chevron-down"></i>
+                                </button>
+                                <button type="button" class="tm-more-btn" data-card-act="more" title="更多操作">
+                                    <i class="fa-solid fa-ellipsis-vertical"></i>
+                                </button>
+                            `}
+                        </div>
                     </div>
                     <div class="tm-list-expand" data-no-card="1">
                         ${isExpanded ? buildListExpandInner(name) : ''}
@@ -942,12 +1044,9 @@
 
         return `
             <div class="tm-card ${isCurrent ? 'tm-current' : ''} ${isSelected ? 'tm-selected' : ''}" data-theme="${escapeHtml(name)}">
-                <div class="tm-cover">
+                <div class="tm-cover" ${coverUrl && !state.sortMode ? 'data-card-act="lightbox-0"' : ''}>
                     ${coverHtml}
-                    ${state.sortMode
-                        ? '<div class="tm-select-check"><i class="fa-solid fa-check"></i></div>'
-                        : (isCurrent ? '<span class="tm-badge-current">使用中</span>' : '')
-                    }
+                    ${state.sortMode ? '<div class="tm-select-check"><i class="fa-solid fa-check"></i></div>' : ''}
                     ${!state.sortMode ? `
                         <button type="button" class="tm-fav-dot ${meta.fav ? 'tm-is-fav' : ''}" data-card-act="fav" title="收藏">
                             <i class="${meta.fav ? 'fa-solid' : 'fa-regular'} fa-star"></i>
@@ -965,6 +1064,7 @@
                     </div>
                     <div class="tm-meta-row">
                         <span class="tm-tag">${escapeHtml(groupLabel)}</span>
+                        <span class="tm-current-slot">${isCurrent ? '<span class="tm-current-pill">使用中</span>' : ''}</span>
                     </div>
                 </div>
                 ${sortControlsHtml}
@@ -974,24 +1074,47 @@
 
     function buildListExpandInner(name) {
         const meta = state.data.themes[name] || {};
-        const preview = state.previews.get(name);
+        const urls = getPreviewUrls(name);
+
+        let galleryHtml = '';
+        if (urls.length === 0) {
+            galleryHtml = `
+                <div class="tm-expand-no-img" data-card-act="upload">
+                    <i class="fa-regular fa-image" style="font-size:20px;opacity:.55;"></i>
+                    <span>还没有预览图，点此上传（支持裁剪或多选整图）</span>
+                </div>
+            `;
+        } else {
+            const singleCls = urls.length === 1 ? 'tm-single' : '';
+            galleryHtml = `
+                <div class="tm-gallery-strip">
+                    ${urls.map((u, i) => `
+                        <div class="tm-gallery-item ${singleCls}" data-card-act="lightbox" data-img-idx="${i}">
+                            <img src="${u}" alt="${escapeHtml(name)} #${i + 1}" decoding="async" />
+                            <span class="tm-gallery-badge">${i === 0 ? '封面 ' : ''}${i + 1}/${urls.length}</span>
+                        </div>
+                    `).join('')}
+                </div>
+            `;
+        }
+
         return `
-            <div class="tm-expand-preview" data-card-act="${preview ? 'lightbox' : 'upload'}">
-                ${preview
-                    ? `<img src="${preview}" alt="${escapeHtml(name)}" decoding="async" />`
-                    : `<div class="tm-expand-no-img">
-                           <i class="fa-regular fa-image" style="font-size:22px;opacity:.6;"></i>
-                           <span>还没有预览图，点此上传并裁剪</span>
-                       </div>`
-                }
-            </div>
+            ${galleryHtml}
             <div class="tm-expand-actions">
                 <button type="button" class="tm-mini-btn tm-primary" data-card-act="apply">
                     <i class="fa-solid fa-check"></i> 应用
                 </button>
                 <button type="button" class="tm-mini-btn" data-card-act="upload">
-                    <i class="fa-regular fa-image"></i> ${preview ? '换图' : '传图'}
+                    <i class="fa-solid fa-crop-simple"></i> 裁剪加图
                 </button>
+                <button type="button" class="tm-mini-btn" data-card-act="upload-multi">
+                    <i class="fa-regular fa-images"></i> 批量传整图
+                </button>
+                ${urls.length > 0 ? `
+                    <button type="button" class="tm-mini-btn" data-card-act="manage-imgs">
+                        <i class="fa-solid fa-sliders"></i> 管图(${urls.length})
+                    </button>
+                ` : ''}
                 <button type="button" class="tm-mini-btn" data-card-act="rename">
                     <i class="fa-solid fa-pen"></i> 改名
                 </button>
@@ -999,7 +1122,7 @@
                     <i class="fa-regular fa-folder"></i> 分组
                 </button>
                 <button type="button" class="tm-mini-btn" data-card-act="fav">
-                    <i class="${meta.fav ? 'fa-solid' : 'fa-regular'} fa-star"></i> ${meta.fav ? '已收藏' : '收藏'}
+                    <i class="${meta.fav ? 'fa-solid' : 'fa-regular'} fa-star"></i> ${meta.fav ? '已藏' : '收藏'}
                 </button>
             </div>
         `;
@@ -1008,6 +1131,7 @@
     function renderContent(reset = true) {
         const container = state.shellEl.querySelector('#tm-items');
         container.className = `tm-items tm-view-${state.data.viewMode}${state.sortMode ? ' tm-sorting' : ''}`;
+        applyGridColsStyle();
 
         if (reset) {
             state.filteredList = computeFilteredThemes();
@@ -1019,7 +1143,7 @@
         if (state.filteredList.length === 0) {
             container.innerHTML = `
                 <div class="tm-empty">
-                    <i class="fa-regular fa-folder-open" style="font-size:28px;opacity:.55;display:block;margin-bottom:8px;"></i>
+                    <i class="fa-regular fa-folder-open" style="font-size:26px;opacity:.5;display:block;margin-bottom:8px;"></i>
                     ${state.searchQuery ? '没有找到匹配的美化主题' : '这个分组里还没有美化哦～'}
                 </div>
             `;
@@ -1059,9 +1183,6 @@
         container.insertAdjacentHTML('beforeend', html);
     }
 
-    /**
-     * 局部刷新单张卡片（不重绘整个列表）
-     */
     function refreshSingleCard(themeName) {
         const container = state.shellEl?.querySelector('#tm-items');
         if (!container) return;
@@ -1076,7 +1197,7 @@
     }
 
     /* ======================================================================
-       单容器事件委托（极速响应）
+       单容器事件委托
        ====================================================================== */
 
     function handleItemsClick(e) {
@@ -1089,7 +1210,6 @@
         if (!card) return;
         const name = card.dataset.theme;
 
-        // 整理模式：排序箭头
         const moveBtn = e.target.closest('[data-move]');
         if (moveBtn) {
             e.stopPropagation();
@@ -1097,15 +1217,21 @@
             return;
         }
 
-        // 卡片内具体动作按钮
         const actEl = e.target.closest('[data-card-act]');
         if (actEl) {
             e.stopPropagation();
             const act = actEl.dataset.cardAct;
             if (act === 'more') openThemeActionSheet(name);
             else if (act === 'fav') toggleFav(name);
-            else if (act === 'upload') triggerUploadPreview(name);
-            else if (act === 'lightbox') openLightbox(name);
+            else if (act === 'upload') triggerUploadSingleCrop(name);
+            else if (act === 'upload-multi') triggerUploadMultipleFull(name);
+            else if (act === 'manage-imgs') openImageManagerModal(name);
+            else if (act === 'lightbox') openLightbox(name, Number(actEl.dataset.imgIdx) || 0);
+            else if (act === 'lightbox-0') {
+                // 网格视图：如果有多图点封面直接看相册，单图则切主题或看图，这里直接看图超方便
+                if (getPreviewUrls(name).length > 1) openLightbox(name, 0);
+                else applyTheme(name);
+            }
             else if (act === 'apply') applyTheme(name);
             else if (act === 'rename') openRenameModal(name);
             else if (act === 'move') openMoveGroupModal([name]);
@@ -1115,7 +1241,6 @@
 
         if (e.target.closest('[data-no-card]')) return;
 
-        // 整理模式下点击卡片勾选/取消勾选
         if (state.sortMode) {
             if (state.selectedThemes.has(name)) state.selectedThemes.delete(name);
             else state.selectedThemes.add(name);
@@ -1124,7 +1249,6 @@
             return;
         }
 
-        // 默认点击卡片直接应用美化
         applyTheme(name);
     }
 
@@ -1133,7 +1257,6 @@
         const container = state.shellEl.querySelector('#tm-items');
         const wasExpanded = state.expandedTheme === name;
 
-        // 收起之前展开的
         if (state.expandedTheme && state.expandedTheme !== name) {
             const prevCard = findCardEl(container, state.expandedTheme);
             if (prevCard) {
@@ -1161,8 +1284,7 @@
         if (!handle || !state.sortMode) return;
         const card = handle.closest('.tm-card');
         if (!card) return;
-        const container = state.shellEl.querySelector('#tm-items');
-        startPointerDrag(e, card, card.dataset.theme, container);
+        startPointerDrag(e, card, card.dataset.theme, state.shellEl.querySelector('#tm-items'));
     }
 
     /* ======================================================================
@@ -1220,9 +1342,8 @@
         if (fromIdx < 0) return;
         order.splice(fromIdx, 1);
         let toIdx = order.indexOf(toName);
-        if (toIdx < 0) {
-            order.push(fromName);
-        } else {
+        if (toIdx < 0) order.push(fromName);
+        else {
             if (position === 'after') toIdx += 1;
             order.splice(toIdx, 0, fromName);
         }
@@ -1239,9 +1360,7 @@
         const onMove = (ev) => {
             const el = document.elementFromPoint(ev.clientX, ev.clientY);
             const overCard = el?.closest?.('.tm-card');
-            if (lastOverCard && lastOverCard !== overCard) {
-                lastOverCard.classList.remove('tm-drag-over');
-            }
+            if (lastOverCard && lastOverCard !== overCard) lastOverCard.classList.remove('tm-drag-over');
             if (overCard && overCard !== card && container.contains(overCard)) {
                 overCard.classList.add('tm-drag-over');
                 lastOverCard = overCard;
@@ -1277,43 +1396,67 @@
     }
 
     /* ======================================================================
-       预览图上传 + 【自由选区裁剪器】
+       多图上传（裁剪加图 + 批量直传完整图 + 图集管理）
        ====================================================================== */
 
-    function triggerUploadPreview(themeName) {
-        const input = state.shellEl.querySelector('#tm-file-input');
+    function triggerUploadSingleCrop(themeName, { asCover = false, onDone = null } = {}) {
+        const input = state.shellEl.querySelector('#tm-file-single');
         input.value = '';
         input.onchange = () => {
             const file = input.files?.[0];
             if (!file) return;
-            openCropperModal(file, themeName);
+            const reader = new FileReader();
+            reader.onerror = () => showToast('读取图片失败');
+            reader.onload = () => {
+                const img = new Image();
+                img.onerror = () => showToast('不支持该图片格式');
+                img.onload = () => launchCropperUI(img, themeName, { asCover, onDone });
+                img.src = reader.result;
+            };
+            reader.readAsDataURL(file);
         };
         input.click();
     }
 
-    function openCropperModal(file, themeName) {
-        const reader = new FileReader();
-        reader.onerror = () => showToast('读取图片失败');
-        reader.onload = () => {
-            const img = new Image();
-            img.onerror = () => showToast('不支持该图片格式');
-            img.onload = () => launchCropperUI(img, themeName);
-            img.src = reader.result;
+    function triggerUploadMultipleFull(themeName, onDone = null) {
+        const input = state.shellEl.querySelector('#tm-file-multi');
+        input.value = '';
+        input.onchange = async () => {
+            const files = Array.from(input.files || []);
+            if (files.length === 0) return;
+            showToast(`正在处理 ${files.length} 张预览图…`);
+            const existing = [...getPreviewDataUrls(themeName)];
+            let added = 0;
+            for (const f of files) {
+                try {
+                    const url = await compressFullImage(f);
+                    existing.push(url);
+                    added++;
+                } catch { /* skip bad file */ }
+            }
+            if (added > 0) {
+                await saveThemePreviews(themeName, existing);
+                refreshSingleCard(themeName);
+                showToast(`已添加 ${added} 张完整预览图（共 ${existing.length} 张）✨`);
+                if (typeof onDone === 'function') onDone();
+            } else {
+                showToast('图片处理失败');
+            }
         };
-        reader.readAsDataURL(file);
+        input.click();
     }
 
-    function launchCropperUI(img, themeName) {
+    function launchCropperUI(img, themeName, { asCover = false, onDone = null } = {}) {
         const modal = openPortalModal(`
             <div class="tm-sheet-header">
-                <div class="tm-sheet-title">选择预览图显示区域</div>
+                <div class="tm-sheet-title">裁剪预览图区域</div>
                 <button type="button" class="tm-icon-btn" data-close="1" style="border:none;"><i class="fa-solid fa-xmark"></i></button>
             </div>
             <div class="tm-crop-stage" id="tm-crop-stage">
                 <canvas id="tm-crop-canvas"></canvas>
                 <div class="tm-crop-grid"></div>
             </div>
-            <div class="tm-crop-hint">单指拖动调整位置 · 滑块或双指缩放</div>
+            <div class="tm-crop-hint">单指拖动选区 · 滑块或双指缩放</div>
             <div class="tm-crop-controls">
                 <i class="fa-solid fa-magnifying-glass-minus" style="font-size:12px;opacity:.65;"></i>
                 <input type="range" id="tm-crop-zoom" min="1" max="4" step="0.02" value="1" />
@@ -1331,14 +1474,12 @@
         const zoomInput = modal.querySelector('#tm-crop-zoom');
         const ctx = canvas.getContext('2d');
 
-        // 舞台逻辑尺寸（16:11）
         canvas.width = CROP_OUT_W;
         canvas.height = CROP_OUT_H;
 
-        // 计算刚好覆盖取景框的基础缩放比例
         const baseScale = Math.max(CROP_OUT_W / img.width, CROP_OUT_H / img.height);
         let zoom = 1;
-        let offsetX = 0; // 画布坐标系偏移
+        let offsetX = 0;
         let offsetY = 0;
 
         function clampOffsets() {
@@ -1355,7 +1496,6 @@
             ctx.clearRect(0, 0, CROP_OUT_W, CROP_OUT_H);
             ctx.fillStyle = '#111318';
             ctx.fillRect(0, 0, CROP_OUT_W, CROP_OUT_H);
-
             const drawW = img.width * baseScale * zoom;
             const drawH = img.height * baseScale * zoom;
             const x = (CROP_OUT_W - drawW) / 2 + offsetX;
@@ -1367,17 +1507,14 @@
 
         draw();
 
-        // 指针拖动 + 双指缩放
         const pointers = new Map();
         let lastCenter = null;
         let lastDist = 0;
 
         function getPinchMetrics() {
             const pts = Array.from(pointers.values());
-            const dx = pts[0].x - pts[1].x;
-            const dy = pts[0].y - pts[1].y;
             return {
-                dist: Math.hypot(dx, dy),
+                dist: Math.hypot(pts[0].x - pts[1].x, pts[0].y - pts[1].y),
                 cx: (pts[0].x + pts[1].x) / 2,
                 cy: (pts[0].y + pts[1].y) / 2,
             };
@@ -1386,9 +1523,8 @@
         stage.addEventListener('pointerdown', (e) => {
             stage.setPointerCapture(e.pointerId);
             pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
-            if (pointers.size === 1) {
-                lastCenter = { x: e.clientX, y: e.clientY };
-            } else if (pointers.size === 2) {
+            if (pointers.size === 1) lastCenter = { x: e.clientX, y: e.clientY };
+            else if (pointers.size === 2) {
                 const m = getPinchMetrics();
                 lastDist = m.dist;
                 lastCenter = { x: m.cx, y: m.cy };
@@ -1399,24 +1535,23 @@
             if (!pointers.has(e.pointerId)) return;
             pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
             const rect = stage.getBoundingClientRect();
-            const ratioX = CROP_OUT_W / Math.max(1, rect.width);
-            const ratioY = CROP_OUT_H / Math.max(1, rect.height);
+            const rx = CROP_OUT_W / Math.max(1, rect.width);
+            const ry = CROP_OUT_H / Math.max(1, rect.height);
 
             if (pointers.size === 1 && lastCenter) {
-                offsetX += (e.clientX - lastCenter.x) * ratioX;
-                offsetY += (e.clientY - lastCenter.y) * ratioY;
+                offsetX += (e.clientX - lastCenter.x) * rx;
+                offsetY += (e.clientY - lastCenter.y) * ry;
                 lastCenter = { x: e.clientX, y: e.clientY };
                 draw();
             } else if (pointers.size === 2) {
                 const m = getPinchMetrics();
                 if (lastDist > 0) {
-                    const factor = m.dist / lastDist;
-                    zoom = Math.max(1, Math.min(4, zoom * factor));
+                    zoom = Math.max(1, Math.min(4, zoom * (m.dist / lastDist)));
                     zoomInput.value = zoom.toFixed(2);
                 }
                 if (lastCenter) {
-                    offsetX += (m.cx - lastCenter.x) * ratioX;
-                    offsetY += (m.cy - lastCenter.y) * ratioY;
+                    offsetX += (m.cx - lastCenter.x) * rx;
+                    offsetY += (m.cy - lastCenter.y) * ry;
                 }
                 lastDist = m.dist;
                 lastCenter = { x: m.cx, y: m.cy };
@@ -1437,11 +1572,9 @@
         stage.addEventListener('pointerup', endPointer);
         stage.addEventListener('pointercancel', endPointer);
 
-        // 鼠标滚轮缩放
         stage.addEventListener('wheel', (e) => {
             e.preventDefault();
-            const delta = e.deltaY < 0 ? 0.12 : -0.12;
-            zoom = Math.max(1, Math.min(4, zoom + delta));
+            zoom = Math.max(1, Math.min(4, zoom + (e.deltaY < 0 ? 0.12 : -0.12)));
             zoomInput.value = zoom.toFixed(2);
             draw();
         }, { passive: false });
@@ -1452,16 +1585,10 @@
         });
 
         modal.querySelector('#tm-crop-reset').addEventListener('click', () => {
-            zoom = 1;
-            offsetX = 0;
-            offsetY = 0;
-            zoomInput.value = '1';
-            draw();
+            zoom = 1; offsetX = 0; offsetY = 0; zoomInput.value = '1'; draw();
         });
 
-        modal.querySelectorAll('[data-close]').forEach(btn => {
-            btn.addEventListener('click', () => modal.remove());
-        });
+        modal.querySelectorAll('[data-close]').forEach(btn => btn.addEventListener('click', () => modal.remove()));
 
         modal.querySelector('#tm-crop-confirm').addEventListener('click', async () => {
             draw();
@@ -1469,15 +1596,144 @@
             if (!dataUrl.startsWith('data:image/webp')) {
                 dataUrl = canvas.toDataURL('image/jpeg', 0.9);
             }
-            await savePreview(themeName, dataUrl);
+            const existing = [...getPreviewDataUrls(themeName)];
+            if (asCover) existing.unshift(dataUrl);
+            else existing.push(dataUrl);
+            await saveThemePreviews(themeName, existing);
             modal.remove();
             refreshSingleCard(themeName);
-            showToast('预览图已保存 ✨');
+            showToast(`已保存预览图（共 ${existing.length} 张）✨`);
+            if (typeof onDone === 'function') onDone();
+        });
+    }
+
+    function openImageManagerModal(themeName) {
+        const renderImgGrid = (modal) => {
+            const urls = getPreviewUrls(themeName);
+            const grid = modal.querySelector('#tm-mgr-img-grid');
+            if (urls.length === 0) {
+                grid.innerHTML = `<div style="grid-column:1/-1;text-align:center;padding:24px 10px;opacity:.6;font-size:13px;">还没有上传预览图，点下方按钮添加吧～</div>`;
+                return;
+            }
+            grid.innerHTML = urls.map((u, i) => `
+                <div class="tm-mgr-img-card" data-idx="${i}">
+                    <img class="tm-mgr-img-thumb" src="${u}" alt="图${i + 1}" data-iact="view" />
+                    <div class="tm-mgr-img-bar">
+                        <span>${i === 0 ? '★ 封面' : `第 ${i + 1} 张`}</span>
+                        <div style="display:flex;gap:4px;">
+                            ${i > 0 ? `<button type="button" class="tm-sort-btn" data-iact="cover" title="设为封面" style="width:auto;padding:0 6px;font-size:10.5px;">设封面</button>` : ''}
+                            <button type="button" class="tm-sort-btn" data-iact="del" title="删除" style="color:var(--tm-danger);">
+                                <i class="fa-regular fa-trash-can"></i>
+                            </button>
+                        </div>
+                    </div>
+                </div>
+            `).join('');
+
+            grid.querySelectorAll('[data-iact]').forEach(btn => {
+                btn.addEventListener('click', async () => {
+                    const idx = Number(btn.closest('.tm-mgr-img-card').dataset.idx);
+                    const act = btn.dataset.iact;
+                    if (act === 'view') {
+                        openLightbox(themeName, idx);
+                    } else if (act === 'cover') {
+                        const arr = [...getPreviewDataUrls(themeName)];
+                        const [picked] = arr.splice(idx, 1);
+                        arr.unshift(picked);
+                        await saveThemePreviews(themeName, arr);
+                        refreshSingleCard(themeName);
+                        renderImgGrid(modal);
+                        showToast('已设为封面 ★');
+                    } else if (act === 'del') {
+                        const arr = [...getPreviewDataUrls(themeName)];
+                        arr.splice(idx, 1);
+                        await saveThemePreviews(themeName, arr);
+                        refreshSingleCard(themeName);
+                        renderImgGrid(modal);
+                        showToast('已删除该图片');
+                    }
+                });
+            });
+        };
+
+        const modal = openPortalModal(`
+            <div class="tm-sheet-header">
+                <div class="tm-sheet-title">管理预览图 · ${escapeHtml(themeName)}</div>
+                <button type="button" class="tm-icon-btn" data-close="1" style="border:none;"><i class="fa-solid fa-xmark"></i></button>
+            </div>
+            <div class="tm-mgr-img-grid" id="tm-mgr-img-grid"></div>
+            <div style="display:flex;gap:8px;">
+                <button type="button" class="tm-btn" id="tm-mgr-add-crop" style="flex:1;">
+                    <i class="fa-solid fa-crop-simple"></i> 裁剪添加
+                </button>
+                <button type="button" class="tm-btn tm-btn-primary" id="tm-mgr-add-multi" style="flex:1;">
+                    <i class="fa-regular fa-images"></i> 批量传完整图
+                </button>
+            </div>
+        `, { center: true });
+
+        modal.querySelector('[data-close]').addEventListener('click', () => modal.remove());
+        renderImgGrid(modal);
+
+        modal.querySelector('#tm-mgr-add-crop').addEventListener('click', () => {
+            modal.remove();
+            triggerUploadSingleCrop(themeName, { onDone: () => openImageManagerModal(themeName) });
+        });
+        modal.querySelector('#tm-mgr-add-multi').addEventListener('click', () => {
+            triggerUploadMultipleFull(themeName, () => renderImgGrid(modal));
         });
     }
 
     /* ======================================================================
-       全局浮层弹窗（Action Sheet / 真改名 / 移分组 / 分组管理 / 大图）
+       多图相册 Lightbox（支持左右切换）
+       ====================================================================== */
+
+    function openLightbox(themeName, startIndex = 0) {
+        const urls = getPreviewUrls(themeName);
+        if (urls.length === 0) return;
+
+        let idx = Math.max(0, Math.min(startIndex, urls.length - 1));
+        const box = document.createElement('div');
+        box.className = 'tm-lightbox';
+        box.innerHTML = `
+            <button type="button" class="tm-lightbox-close" title="关闭"><i class="fa-solid fa-xmark"></i></button>
+            <img id="tm-lb-img" src="${urls[idx]}" alt="${escapeHtml(themeName)}" />
+            ${urls.length > 1 ? `
+                <div class="tm-lightbox-nav">
+                    <button type="button" id="tm-lb-prev"><i class="fa-solid fa-chevron-left"></i> 上一张</button>
+                    <span id="tm-lb-counter">${idx + 1} / ${urls.length}</span>
+                    <button type="button" id="tm-lb-next">下一张 <i class="fa-solid fa-chevron-right"></i></button>
+                </div>
+            ` : ''}
+            <div class="tm-lightbox-caption">${escapeHtml(themeName)}</div>
+        `;
+        blockDrawerAutoClose(box);
+
+        const update = () => {
+            box.querySelector('#tm-lb-img').src = urls[idx];
+            const counter = box.querySelector('#tm-lb-counter');
+            if (counter) counter.textContent = `${idx + 1} / ${urls.length}`;
+        };
+
+        box.querySelector('#tm-lb-prev')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            idx = (idx - 1 + urls.length) % urls.length;
+            update();
+        });
+        box.querySelector('#tm-lb-next')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            idx = (idx + 1) % urls.length;
+            update();
+        });
+
+        box.addEventListener('click', (e) => {
+            if (e.target === box || e.target.closest('.tm-lightbox-close')) box.remove();
+        });
+        document.body.appendChild(box);
+    }
+
+    /* ======================================================================
+       全局浮层（Action Sheet / 真改名 / 分组 / 更多菜单）
        ====================================================================== */
 
     function openPortalModal(html, { center = false } = {}) {
@@ -1492,23 +1748,6 @@
         });
         document.body.appendChild(backdrop);
         return backdrop;
-    }
-
-    function openLightbox(themeName) {
-        const src = state.previews.get(themeName);
-        if (!src) return;
-        const box = document.createElement('div');
-        box.className = 'tm-lightbox';
-        box.innerHTML = `
-            <button type="button" class="tm-lightbox-close" title="关闭"><i class="fa-solid fa-xmark"></i></button>
-            <img src="${src}" alt="${escapeHtml(themeName)}" />
-            <div class="tm-lightbox-caption">${escapeHtml(themeName)}</div>
-        `;
-        blockDrawerAutoClose(box);
-        box.addEventListener('click', (e) => {
-            if (e.target === box || e.target.closest('.tm-lightbox-close')) box.remove();
-        });
-        document.body.appendChild(box);
     }
 
     function toggleFav(name) {
@@ -1526,7 +1765,7 @@
 
     function openThemeActionSheet(name) {
         const meta = state.data.themes[name] || {};
-        const hasPreview = state.previews.has(name);
+        const imgCount = getPreviewUrls(name).length;
 
         const modal = openPortalModal(`
             <div class="tm-sheet-header">
@@ -1537,15 +1776,18 @@
                 <button type="button" class="tm-action-item" data-act="apply">
                     <i class="fa-solid fa-check-circle"></i> <span>应用此美化</span>
                 </button>
-                <button type="button" class="tm-action-item" data-act="upload">
-                    <i class="fa-regular fa-image"></i> <span>${hasPreview ? '更换并裁剪预览图' : '上传并裁剪预览图'}</span>
+                <button type="button" class="tm-action-item" data-act="upload-crop">
+                    <i class="fa-solid fa-crop-simple"></i> <span>上传并裁剪封面图</span>
                 </button>
-                ${hasPreview ? `
+                <button type="button" class="tm-action-item" data-act="upload-multi">
+                    <i class="fa-regular fa-images"></i> <span>批量上传多张完整图（不裁切）</span>
+                </button>
+                ${imgCount > 0 ? `
                     <button type="button" class="tm-action-item" data-act="view-img">
-                        <i class="fa-solid fa-magnifying-glass-plus"></i> <span>查看大图</span>
+                        <i class="fa-solid fa-magnifying-glass-plus"></i> <span>查看预览图相册（${imgCount} 张）</span>
                     </button>
-                    <button type="button" class="tm-action-item tm-danger" data-act="remove-img">
-                        <i class="fa-regular fa-trash-can"></i> <span>移除预览图</span>
+                    <button type="button" class="tm-action-item" data-act="manage-imgs">
+                        <i class="fa-solid fa-sliders"></i> <span>管理预览图（设封面 / 删除）</span>
                     </button>
                 ` : ''}
                 <button type="button" class="tm-action-item" data-act="rename">
@@ -1562,17 +1804,14 @@
 
         modal.querySelector('[data-close]')?.addEventListener('click', () => modal.remove());
         modal.querySelectorAll('[data-act]').forEach(btn => {
-            btn.addEventListener('click', async () => {
+            btn.addEventListener('click', () => {
                 const act = btn.dataset.act;
                 modal.remove();
                 if (act === 'apply') applyTheme(name);
-                else if (act === 'upload') triggerUploadPreview(name);
-                else if (act === 'view-img') openLightbox(name);
-                else if (act === 'remove-img') {
-                    await deletePreview(name);
-                    refreshSingleCard(name);
-                    showToast('已移除预览图');
-                }
+                else if (act === 'upload-crop') triggerUploadSingleCrop(name, { asCover: true });
+                else if (act === 'upload-multi') triggerUploadMultipleFull(name);
+                else if (act === 'view-img') openLightbox(name, 0);
+                else if (act === 'manage-imgs') openImageManagerModal(name);
                 else if (act === 'rename') openRenameModal(name);
                 else if (act === 'move') openMoveGroupModal([name]);
                 else if (act === 'fav') toggleFav(name);
@@ -1602,9 +1841,8 @@
             saveBtn.disabled = true;
             saveBtn.textContent = '保存中…';
             const ok = await renameThemeReal(oldName, input.value);
-            if (ok) {
-                modal.remove();
-            } else {
+            if (ok) modal.remove();
+            else {
                 saveBtn.disabled = false;
                 saveBtn.textContent = '确认改名';
             }
@@ -1612,9 +1850,7 @@
 
         modal.querySelectorAll('[data-close]').forEach(b => b.addEventListener('click', () => modal.remove()));
         saveBtn.addEventListener('click', doRename);
-        input.addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') doRename();
-        });
+        input.addEventListener('keydown', (e) => { if (e.key === 'Enter') doRename(); });
     }
 
     function openMoveGroupModal(themeNames) {
@@ -1736,9 +1972,7 @@
         };
 
         modal.querySelector('#tm-new-grp-btn').addEventListener('click', addGroup);
-        modal.querySelector('#tm-new-grp-input').addEventListener('keydown', (e) => {
-            if (e.key === 'Enter') addGroup();
-        });
+        modal.querySelector('#tm-new-grp-input').addEventListener('keydown', (e) => { if (e.key === 'Enter') addGroup(); });
     }
 
     function openMoreMenu() {
@@ -1747,12 +1981,19 @@
                 <div class="tm-sheet-title">管理器选项</div>
                 <button type="button" class="tm-icon-btn" data-close="1" style="border:none;"><i class="fa-solid fa-xmark"></i></button>
             </div>
+            <label class="tm-field-label">视图与列数</label>
+            <div style="display:flex;gap:6px;margin-bottom:10px;flex-wrap:wrap;">
+                <button type="button" class="tm-mini-btn ${state.data.viewMode === 'list' ? 'tm-primary' : ''}" data-layout="list">单列列表</button>
+                ${[1, 2, 3, 4].map(n => `
+                    <button type="button" class="tm-mini-btn ${state.data.viewMode === 'grid' && state.data.gridCols === n ? 'tm-primary' : ''}" data-layout="grid-${n}">画廊 ${n} 列</button>
+                `).join('')}
+            </div>
             <div class="tm-action-list">
                 <button type="button" class="tm-action-item" data-mact="groups">
                     <i class="fa-regular fa-folder-open"></i> <span>管理分组（新建/改名/排序）</span>
                 </button>
                 <button type="button" class="tm-action-item" data-mact="export">
-                    <i class="fa-solid fa-download"></i> <span>导出备份（含分组、排序与预览图）</span>
+                    <i class="fa-solid fa-download"></i> <span>导出备份（含分组、排序与多张预览图）</span>
                 </button>
                 <button type="button" class="tm-action-item" data-mact="import">
                     <i class="fa-solid fa-upload"></i> <span>导入备份 JSON</span>
@@ -1761,6 +2002,23 @@
         `);
 
         modal.querySelector('[data-close]').addEventListener('click', () => modal.remove());
+        modal.querySelectorAll('[data-layout]').forEach(btn => {
+            btn.addEventListener('click', () => {
+                const val = btn.dataset.layout;
+                if (val === 'list') {
+                    state.data.viewMode = 'list';
+                } else {
+                    state.data.viewMode = 'grid';
+                    state.data.gridCols = Number(val.replace('grid-', '')) || 2;
+                }
+                state.expandedTheme = null;
+                saveData();
+                modal.remove();
+                renderHeaderState();
+                renderContent(true);
+            });
+        });
+
         modal.querySelectorAll('[data-mact]').forEach(btn => {
             btn.addEventListener('click', () => {
                 const act = btn.dataset.mact;
@@ -1774,9 +2032,12 @@
 
     function exportBackup() {
         const previewsObj = {};
-        state.previews.forEach((v, k) => { previewsObj[k] = v; });
+        state.previews.forEach((v, k) => {
+            if (v?.dataUrls?.length) previewsObj[k] = v.dataUrls;
+        });
         const payload = {
             app: 'st-theme-manager',
+            version: 2,
             exportedAt: new Date().toISOString(),
             data: state.data,
             previews: previewsObj,
@@ -1801,9 +2062,11 @@
             if (!parsed?.data || !Array.isArray(parsed.data.groups)) {
                 throw new Error('备份文件格式不正确');
             }
+            const cols = Number(parsed.data.gridCols);
             state.data = {
                 version: 2,
                 viewMode: parsed.data.viewMode === 'grid' ? 'grid' : 'list',
+                gridCols: [1, 2, 3, 4].includes(cols) ? cols : 2,
                 collapsed: Boolean(parsed.data.collapsed),
                 groups: parsed.data.groups,
                 order: Array.isArray(parsed.data.order) ? parsed.data.order : [],
@@ -1814,7 +2077,9 @@
             if (parsed.previews && typeof parsed.previews === 'object') {
                 for (const [k, v] of Object.entries(parsed.previews)) {
                     if (typeof v === 'string' && v.startsWith('data:image/')) {
-                        await savePreview(k, v);
+                        await saveThemePreviews(k, [v]);
+                    } else if (Array.isArray(v)) {
+                        await saveThemePreviews(k, v);
                     }
                 }
             }
