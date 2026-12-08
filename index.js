@@ -15,9 +15,10 @@
     const DB_NAME = 'st_theme_manager_db';
     const DB_STORE = 'previews';
     const PAGE_SIZE = 16;
-    const CROP_OUT_W = 800;
-    const CROP_OUT_H = 550; // 16:11
-    const FULL_IMG_MAX_SIDE = 1280; // 完整图最长边，清晰又省空间
+    const CROP_OUT_W = 1200;
+    const CROP_OUT_H = 825; // 16:11 高清封面
+    const RAW_KEEP_MAX_BYTES = 2.5 * 1024 * 1024; // 2.5MB 以内直接保留原画质不糊
+    const FULL_IMG_MAX_WIDTH = 1440; // 超大图仅限制宽度，不压扁长截图高度
 
     const DEFAULT_DATA = {
         version: 2,
@@ -307,18 +308,20 @@
             const reader = new FileReader();
             reader.onerror = () => reject(new Error('读取图片失败'));
             reader.onload = () => {
+                const rawDataUrl = reader.result;
+                // 2.5MB 以内的常见截图直接保留原图，文字零模糊！
+                if (file.size <= RAW_KEEP_MAX_BYTES && typeof rawDataUrl === 'string' && rawDataUrl.startsWith('data:image/')) {
+                    resolve(rawDataUrl);
+                    return;
+                }
                 const img = new Image();
                 img.onerror = () => reject(new Error('图片格式不支持'));
                 img.onload = () => {
                     let { width, height } = img;
-                    if (width > FULL_IMG_MAX_SIDE || height > FULL_IMG_MAX_SIDE) {
-                        if (width >= height) {
-                            height = Math.round((height * FULL_IMG_MAX_SIDE) / width);
-                            width = FULL_IMG_MAX_SIDE;
-                        } else {
-                            width = Math.round((width * FULL_IMG_MAX_SIDE) / height);
-                            height = FULL_IMG_MAX_SIDE;
-                        }
+                    // 只按宽度缩放，绝不把竖屏长截图压扁压糊
+                    if (width > FULL_IMG_MAX_WIDTH) {
+                        height = Math.round((height * FULL_IMG_MAX_WIDTH) / width);
+                        width = FULL_IMG_MAX_WIDTH;
                     }
                     const canvas = document.createElement('canvas');
                     canvas.width = width;
@@ -327,13 +330,13 @@
                     ctx.imageSmoothingEnabled = true;
                     ctx.imageSmoothingQuality = 'high';
                     ctx.drawImage(img, 0, 0, width, height);
-                    let dataUrl = canvas.toDataURL('image/webp', 0.86);
+                    let dataUrl = canvas.toDataURL('image/webp', 0.94);
                     if (!dataUrl.startsWith('data:image/webp')) {
-                        dataUrl = canvas.toDataURL('image/jpeg', 0.88);
+                        dataUrl = canvas.toDataURL('image/jpeg', 0.95);
                     }
                     resolve(dataUrl);
                 };
-                img.src = reader.result;
+                img.src = rawDataUrl;
             };
             reader.readAsDataURL(file);
         });
@@ -1044,7 +1047,7 @@
 
         return `
             <div class="tm-card ${isCurrent ? 'tm-current' : ''} ${isSelected ? 'tm-selected' : ''}" data-theme="${escapeHtml(name)}">
-                <div class="tm-cover" ${coverUrl && !state.sortMode ? 'data-card-act="lightbox-0"' : ''}>
+                <div class="tm-cover" ${!state.sortMode ? `data-card-act="${coverUrl ? 'lightbox-0' : 'manage-imgs'}"` : ''}>
                     ${coverHtml}
                     ${state.sortMode ? '<div class="tm-select-check"><i class="fa-solid fa-check"></i></div>' : ''}
                     ${!state.sortMode ? `
@@ -1079,9 +1082,9 @@
         let galleryHtml = '';
         if (urls.length === 0) {
             galleryHtml = `
-                <div class="tm-expand-no-img" data-card-act="upload">
+                <div class="tm-expand-no-img" data-card-act="manage-imgs">
                     <i class="fa-regular fa-image" style="font-size:20px;opacity:.55;"></i>
-                    <span>还没有预览图，点此上传（支持裁剪或多选整图）</span>
+                    <span>还没有预览图，点此上传</span>
                 </div>
             `;
         } else {
@@ -1104,17 +1107,9 @@
                 <button type="button" class="tm-mini-btn tm-primary" data-card-act="apply">
                     <i class="fa-solid fa-check"></i> 应用
                 </button>
-                <button type="button" class="tm-mini-btn" data-card-act="upload">
-                    <i class="fa-solid fa-crop-simple"></i> 裁剪加图
+                <button type="button" class="tm-mini-btn" data-card-act="manage-imgs">
+                    <i class="fa-regular fa-images"></i> 预览图${urls.length ? `(${urls.length})` : ''}
                 </button>
-                <button type="button" class="tm-mini-btn" data-card-act="upload-multi">
-                    <i class="fa-regular fa-images"></i> 批量传整图
-                </button>
-                ${urls.length > 0 ? `
-                    <button type="button" class="tm-mini-btn" data-card-act="manage-imgs">
-                        <i class="fa-solid fa-sliders"></i> 管图(${urls.length})
-                    </button>
-                ` : ''}
                 <button type="button" class="tm-mini-btn" data-card-act="rename">
                     <i class="fa-solid fa-pen"></i> 改名
                 </button>
@@ -1228,9 +1223,8 @@
             else if (act === 'manage-imgs') openImageManagerModal(name);
             else if (act === 'lightbox') openLightbox(name, Number(actEl.dataset.imgIdx) || 0);
             else if (act === 'lightbox-0') {
-                // 网格视图：如果有多图点封面直接看相册，单图则切主题或看图，这里直接看图超方便
-                if (getPreviewUrls(name).length > 1) openLightbox(name, 0);
-                else applyTheme(name);
+                // 网格视图点封面直接看大图（绝不误换美化！）
+                openLightbox(name, 0);
             }
             else if (act === 'apply') applyTheme(name);
             else if (act === 'rename') openRenameModal(name);
@@ -1592,9 +1586,9 @@
 
         modal.querySelector('#tm-crop-confirm').addEventListener('click', async () => {
             draw();
-            let dataUrl = canvas.toDataURL('image/webp', 0.88);
+            let dataUrl = canvas.toDataURL('image/webp', 0.94);
             if (!dataUrl.startsWith('data:image/webp')) {
-                dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+                dataUrl = canvas.toDataURL('image/jpeg', 0.95);
             }
             const existing = [...getPreviewDataUrls(themeName)];
             if (asCover) existing.unshift(dataUrl);
@@ -1602,7 +1596,7 @@
             await saveThemePreviews(themeName, existing);
             modal.remove();
             refreshSingleCard(themeName);
-            showToast(`已保存预览图（共 ${existing.length} 张）✨`);
+            showToast(`已保存高清预览图（共 ${existing.length} 张）✨`);
             if (typeof onDone === 'function') onDone();
         });
     }
@@ -1776,20 +1770,9 @@
                 <button type="button" class="tm-action-item" data-act="apply">
                     <i class="fa-solid fa-check-circle"></i> <span>应用此美化</span>
                 </button>
-                <button type="button" class="tm-action-item" data-act="upload-crop">
-                    <i class="fa-solid fa-crop-simple"></i> <span>上传并裁剪封面图</span>
+                <button type="button" class="tm-action-item" data-act="manage-imgs">
+                    <i class="fa-regular fa-images"></i> <span>${imgCount > 0 ? `预览图（${imgCount} 张 · 查看/增删/设封面）` : '上传预览图（裁剪 / 多选原图）'}</span>
                 </button>
-                <button type="button" class="tm-action-item" data-act="upload-multi">
-                    <i class="fa-regular fa-images"></i> <span>批量上传多张完整图（不裁切）</span>
-                </button>
-                ${imgCount > 0 ? `
-                    <button type="button" class="tm-action-item" data-act="view-img">
-                        <i class="fa-solid fa-magnifying-glass-plus"></i> <span>查看预览图相册（${imgCount} 张）</span>
-                    </button>
-                    <button type="button" class="tm-action-item" data-act="manage-imgs">
-                        <i class="fa-solid fa-sliders"></i> <span>管理预览图（设封面 / 删除）</span>
-                    </button>
-                ` : ''}
                 <button type="button" class="tm-action-item" data-act="rename">
                     <i class="fa-solid fa-pen"></i> <span>重命名美化（修改真实名称）</span>
                 </button>
@@ -1808,9 +1791,6 @@
                 const act = btn.dataset.act;
                 modal.remove();
                 if (act === 'apply') applyTheme(name);
-                else if (act === 'upload-crop') triggerUploadSingleCrop(name, { asCover: true });
-                else if (act === 'upload-multi') triggerUploadMultipleFull(name);
-                else if (act === 'view-img') openLightbox(name, 0);
                 else if (act === 'manage-imgs') openImageManagerModal(name);
                 else if (act === 'rename') openRenameModal(name);
                 else if (act === 'move') openMoveGroupModal([name]);
